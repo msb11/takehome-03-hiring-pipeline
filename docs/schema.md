@@ -59,7 +59,8 @@ One candidate applying to one opening. Holds the *current* pipeline state.
 | `updated_at` | `TIMESTAMP(3)` | Not null |
 
 Constraints and indexes:
-- Unique `(job_opening_id, candidate_email)`; this also serves same-opening lookups.
+- Partial unique `(job_opening_id, candidate_email) WHERE stage <> 'REJECTED'` (`applications_active_job_candidate_key`) — prevents duplicate active applications for the same opening while allowing a rejected candidate to submit a fresh application later.
+- `(candidate_email)` — cross-opening and prior-attempt history lookups.
 - `(job_opening_id, stage)` — list filters and funnel counts.
 - `(stage, stage_entered_at)` — stalled-application query.
 - `(created_at)`, `(updated_at)` — the list's sort options.

@@ -29,12 +29,12 @@
 - **Rejected:** A `dismissed` boolean on the application; delete-on-reinstate.
 - **Cost I accepted:** The dismissal must store the exact timestamp read from the application row, because a recomputed value could differ by precision. Also an extra `stage` column that is redundant, kept for a readable audit trail.
 
-## 5. Candidate details embedded on `applications`; unique per opening
+## 5. Candidate details embedded on `applications`; partial unique index per opening
 - **Status:** implemented
-- **Chose:** `candidate_name` and `candidate_email` live on `applications`, with `unique(job_opening_id, candidate_email)` and emails lowercased (CHECK plus Express).
-- **Rejected:** A separate `candidates` table (the cleaner model for deduplication), and a partial unique index that excludes `REJECTED` applications.
-- **Why:** The brief's complaint is that a rejected candidate who reapplies has no findable history. Making the same-opening duplicate a hard error forces the recruiter to find the old application and reinstate it, so history stays in one thread. Applying to a different opening is still allowed, and the seed includes that case (Kavita Rao).
-- **Cost I accepted:** No automatic dedupe across openings, and the API must turn the constraint violation into a clear "already exists, view or reinstate it" response instead of a raw database error.
+- **Chose:** `candidate_name` and `candidate_email` live on `applications` (with `candidate_email` indexed and lowercased via `CHECK` plus Express), and uniqueness per opening is enforced via a PostgreSQL partial unique index on `(job_opening_id, candidate_email) WHERE stage <> 'REJECTED'`.
+- **Rejected:** A separate `candidates` table (the cleaner model for deduplication), and an unconditional `unique(job_opening_id, candidate_email)` constraint (initially considered to force in-place reinstatement).
+- **Why:** Reinstating an existing row fits a short-term mistaken rejection, but breaks when a candidate is rejected and reapplies months later—they need a fresh application ID, stage timeline, and panel instead of mutating a closed record. The partial unique index blocks duplicate active applications to the same opening while letting a rejected candidate submit a new application later, with prior attempts across the same or other openings still findable via indexed lowercase `candidate_email` (including Kavita Rao's cross-opening case in the seed).
+- **Cost I accepted:** Prisma cannot express partial unique indexes in `schema.prisma`, so the index lives in a hand-written SQL migration and removes the generated compound `findUnique` selector. No automatic dedupe exists across openings, and the API must translate partial-index constraint violations on active applications into a clear conflict response instead of a raw database error.
 
 ## 6. A searchable, paginated list instead of a Kanban board
 - **Status:** planned
