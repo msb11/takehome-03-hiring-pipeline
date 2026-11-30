@@ -1,33 +1,98 @@
-# Architectural & Schema Decisions
+# Decisions
 
-## 1. Neon PostgreSQL (Pooled + Direct Connections)
-- **Choice:** PostgreSQL on Neon with separate `DATABASE_URL` (PgBouncer pooler) and `DIRECT_URL` (unpooled) connections.
-- **Why:** Runtime API queries go through the pooler to handle concurrent Express requests cleanly, while Prisma CLI migrations and the seed script use `DIRECT_URL` to avoid PgBouncer transaction-mode issues with DDL locks.
+## 1. Neon Postgres, with a pooled and a direct connection
+- **Status:** implemented, commit `<hash>` (CLI moved to the direct URL in `prisma.config.ts`)
+- **Chose:** Neon, with `DATABASE_URL` (PgBouncer pooler) for the running app and `DIRECT_URL` (unpooled) for the Prisma CLI and the seed script.
+- **Rejected:** Supabase (the brief's suggestion, but nothing else in my stack depended on it), and a single connection string for everything.
+- **Why:** The pooler suits many short app requests. Migrations take DDL locks and can misbehave through PgBouncer's transaction mode.
+- **Cost I accepted:** Two env vars to keep in sync across local, Render and CI.
+- **Note:** I first ran `migrate dev` through the pooler without noticing, because the CLI follows `prisma.config.ts` rather than `directUrl` in `schema.prisma`. I caught it from the host name in the command output and fixed the config.
 
-## 2. Native Postgres Enums over Raw Strings
-- **Choice:** Use Postgres enums (`Role`, `JobStatus`, `Stage`, `EventType`) for states and event types.
-- **Why:** Invalid stages or roles fail at the database boundary even if an API check is missed. Adding a new stage later requires a migration, which is a fair trade-off for strict state integrity in a fixed hiring pipeline.
+## 2. Native Postgres enums instead of string columns
+- **Status:** implemented
+- **Chose:** Enums for `Role`, `JobStatus`, `Stage` and `EventType`.
+- **Rejected:** `TEXT` columns with application-side validation, and `TEXT` plus CHECK constraints.
+- **Why:** A typo like `"Screning"` can never be stored, and every `WHERE stage = ...` query is guaranteed to see every row, even if an API check has a bug.
+- **Cost I accepted:** Adding a stage needs a migration. For a fixed hiring pipeline I want that friction.
 
-## 3. Dual-State Pipeline (`applications.stage` + `application_events`)
-- **Choice:** Store current `stage` and `stage_entered_at` on `applications` alongside an append-only `application_events` audit log.
-- **Why:** Computing current stage from the latest event row would require window functions or subqueries on every board load, dashboard aggregation, and stalled-alert check. Keeping current state on `applications` makes reads fast, while wrapping state changes in `prisma.$transaction()` keeps both tables in sync.
+## 3. Current state on `applications`, plus an append-only event log
+- **Status:** implemented in the schema; the transition service that keeps them in sync is `planned`
+- **Chose:** Store `stage` and `stage_entered_at` on `applications`, and write every change to `application_events` in the same transaction.
+- **Rejected:** Deriving the current stage from the latest event on every read (needs a subquery or window function per row in the list, funnel counts and stall query), and event-sourcing with a full replay.
+- **Why:** The list endpoint filters, sorts and counts by stage constantly. Reads should be a plain indexed column.
+- **Cost I accepted:** Two sources of truth that can drift. Mitigation: exactly one transition function changes them, inside one transaction, and it is the only code path used by single moves, bulk actions and reinstatement.
 
-## 4. Keying `alert_dismissals` on `(application_id, stage_entered_at)`
-- **Choice:** Unique constraint on `(application_id, stage_entered_at)` rather than `(application_id, stage)`.
-- **Why:** Originally considered keying on `(application_id, stage)` and deleting dismissal rows on reinstatement. Keying on `stage_entered_at` solves the problem cleanly: reinstating a candidate resets `stage_entered_at`, so an older dismissal stops suppressing alerts automatically while keeping the full dismissal audit trail intact.
+## 4. Alert dismissals keyed on `(application_id, stage_entered_at)`
+- **Status:** implemented in the schema; the dismissal logic is `planned`
+- **Reversed during design:** I first planned `unique(application_id, stage)` and deleting the dismissal row when an application is reinstated, so a reinstated candidate could stall and alert again. I changed it before writing any code, for two reasons. Deleting rows throws away audit data. And a cleanup rule has to be remembered in every code path that moves a stage; one missed path means an alert is silenced forever.
+- **Chose:** Each dismissal stores the `stage_entered_at` it applied to. An alert is hidden only if a dismissal matches the application's current `stage_entered_at`. Advancing and reinstating both change that value, so the old dismissal stops matching with no cleanup.
+- **Rejected:** A `dismissed` boolean on the application; delete-on-reinstate.
+- **Cost I accepted:** The dismissal must store the exact timestamp read from the application row, because a recomputed value could differ by precision. Also an extra `stage` column that is redundant, kept for a readable audit trail.
 
-## 5. Embedded Candidate Fields & `@@unique([job_opening_id, candidate_email])`
-- **Choice:** Keep `candidate_name` and `candidate_email` directly on `applications` instead of a separate `candidates` table, and enforce uniqueness per `(job_opening_id, candidate_email)`.
-- **Why:** Avoiding a `candidates` join keeps list, filter, and search queries simple. Enforcing uniqueness per opening keeps a candidate's history for that role in one thread—if a rejected candidate reapplies to the same opening, the UI prompts the recruiter to view or reinstate the existing application instead of creating a duplicate. Reapplying to a *different* opening remains allowed.
+## 5. Candidate details embedded on `applications`; unique per opening
+- **Status:** implemented
+- **Chose:** `candidate_name` and `candidate_email` live on `applications`, with `unique(job_opening_id, candidate_email)` and emails lowercased (CHECK plus Express).
+- **Rejected:** A separate `candidates` table (the cleaner model for deduplication), and a partial unique index that excludes `REJECTED` applications.
+- **Why:** The brief's complaint is that a rejected candidate who reapplies has no findable history. Making the same-opening duplicate a hard error forces the recruiter to find the old application and reinstate it, so history stays in one thread. Applying to a different opening is still allowed, and the seed includes that case (Kavita Rao).
+- **Cost I accepted:** No automatic dedupe across openings, and the API must turn the constraint violation into a clear "already exists, view or reinstate it" response instead of a raw database error.
 
-## 6. Stateless JWTs with Per-Request `isActive` Checks
-- **Choice:** Omit a `sessions` table and authenticate with JWTs, while querying `users.is_active` on every authenticated request.
-- **Why:** Keeps auth stateless without leaving deactivated users active until their token expires. Users are soft-deactivated (`is_active = false`) rather than deleted so historical `actor_id` and `subject_user_id` foreign keys remain intact.
+## 6. A searchable, paginated list instead of a Kanban board
+- **Status:** planned
+- **Chose:** Spend the frontend time on a server-side list: text search, filters, sorting, pagination with total count, and bulk actions.
+- **Rejected:** A drag-and-drop pipeline board, which my first plan included.
+- **Why:** The brief requires the list and the bulk results dialog and never mentions a board. A board is a stretch feature, and drag-and-drop would also make the one-step-at-a-time rule awkward to present.
+- **Cost I accepted:** A less visual pipeline view. The dashboard's per-stage breakdown covers the "see the funnel at a glance" need.
 
-## 7. Conditional Updates for Stage Concurrency
-- **Choice:** Use `updateMany` with `WHERE id = ? AND stage = ?` inside transactions rather than adding a separate `version` column.
-- **Why:** A 0-row update detects concurrent stage changes cleanly (`409 Conflict` on single-candidate moves, or a per-item skipped result during bulk actions) without extra column overhead.
+## 7. Reinstating resets `stage_entered_at`
+- **Status:** planned
+- **Chose:** A reinstated application restores `rejected_from_stage` and sets `stage_entered_at` to the reinstatement time.
+- **Rejected:** Preserving the original `stage_entered_at`.
+- **Why:** Otherwise a candidate rejected months ago would reappear as instantly "stalled" for no reason a recruiter could act on.
+- **Cost I accepted:** Time spent in the stage before rejection is not counted. The timeline still has the full history.
 
-## 8. Database-Level Guardrails in SQL Migrations
-- **Choice:** Enforce `CHECK` constraints and triggers in hand-written SQL migrations for rules Prisma cannot express natively (lowercase emails, `rejected_from_stage` consistency, `INTERVIEWER`-only panel assignments, and append-only `application_events`).
-- **Why:** Application-layer checks alone can be bypassed by bugs or direct queries; putting them in Postgres makes the invariants self-enforcing.
+## 8. Database-level guardrails in a hand-written migration
+- **Status:** implemented and verified, commit `<hash>`
+- **Chose:** A separate `db_constraints` migration with CHECK constraints and triggers: lowercase emails, `rejected_from_stage` consistency, required fields per event type, interviewer-only panels, and append-only `application_events`.
+- **Rejected:** Relying only on application checks, and "we just don't expose an edit endpoint" for immutability.
+- **Why:** The brief says history cannot be rewritten. A promise in the API layer does not stop a bug or a direct query. I proved each rule by running the violating SQL against Neon (see `schema.md`).
+- **Cost I accepted:** Triggers and CHECKs are invisible to Prisma and need hand-written SQL. The table owner can still drop a trigger, so this protects against bugs, not a malicious owner (a restricted app role would, and is a next step). `TRUNCATE` is blocked too, so re-seeding uses `prisma migrate reset`.
+
+## 9. One seed helper that builds history from a target state
+- **Status:** implemented, commit `<hash>`
+- **Chose:** `seedApplication()` takes a final stage, ages and a panel, and generates the whole event chain with backdated timestamps. The seed runs in one transaction, uses dates relative to now, and refuses to run with `NODE_ENV=production` unless overridden.
+- **Rejected:** Hand-writing events per application (my first seed did this and produced a timeline saying "moved today" while the stall alert said "12 days"), and fixed calendar dates that would go stale.
+- **Why:** The demo has to show the system doing something, and a timeline that contradicts the data would look like a bug.
+- **Cost I accepted:** The helper is more code than a few inserts, and the seed only runs on an empty database.
+
+## 10. Stateless JWT auth with an `isActive` check on every request
+- **Status:** planned
+- **Chose:** JWTs, no sessions table, and the auth middleware loads the user and rejects the request if `is_active` is false.
+- **Rejected:** Server-side sessions, and checking `is_active` only at login.
+- **Why:** No session store to host on a free tier. Checking on every request means a deactivated user stops working immediately instead of when the token expires.
+- **Cost I accepted:** One extra primary-key lookup per request, and no way to revoke a single token other than deactivating the user.
+
+## 11. Conditional `updateMany` for concurrency, not a version column
+- **Status:** planned
+- **Chose:** Move stages with `UPDATE ... WHERE id = ? AND stage = ?`. Zero rows updated means someone else moved it first: HTTP 409 for a single move, a per-candidate "refused: stage changed" result inside a bulk action.
+- **Rejected:** A `version` column (and doing both).
+- **Why:** The conflict that matters is two people moving the same candidate. The stage in the `WHERE` clause catches exactly that with no extra column.
+- **Cost I accepted:** Concurrent edits to notes or candidate details are last-write-wins.
+
+---
+
+## Smaller decisions
+
+- **`source` is free text, not an enum.** New channels appear without a migration. Cost: "Linkedin" and "LinkedIn" can split in reports; the UI should offer a dropdown of existing values.
+- **One `STALL_DAYS = 10` constant** shared by the seed and the alert query, so demo data cannot disagree with the real rule.
+- **IDs are CUIDs, not sequential integers.** Unguessable IDs are a second layer beside server-side permission checks, which are still the real protection.
+- **Alerts are computed on read and never stored.** A stored alert is a second copy that can go stale. Only dismissals are stored.
+- **No `sessions` or `candidates` tables.** See decisions 5 and 10.
+
+---
+
+## Open decisions (to settle before the relevant code)
+
+- What "interviews scheduled this week" means. Current leaning: applications that entered `INTERVIEW` in the last 7 days, because the schema has no scheduling table.
+- Whether stalled alerts exclude archived openings and closed jobs.
+- What an interviewer sees on an assigned application: the full timeline, or only their own feedback.
+- Whether feedback is allowed on rejected or hired applications. Leaning towards allowing it.
