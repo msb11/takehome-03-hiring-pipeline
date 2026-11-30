@@ -1,0 +1,96 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  name         String
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  role         String   // 'recruiter' | 'interviewer'
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  openingsCreated JobOpening[]             @relation("CreatedOpenings")
+  panelReviews    ApplicationInterviewer[]
+  timelineEvents  TimelineEvent[]
+
+  @@map("users")
+}
+
+model JobOpening {
+  id          Int      @id @default(autoincrement())
+  title       String
+  department  String
+  description String
+  status      String   @default("open") // 'open' | 'closed'
+  isArchived  Boolean  @default(false) @map("is_archived")
+  createdById Int      @map("created_by")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  createdBy    User          @relation("CreatedOpenings", fields: [createdById], references: [id], onDelete: Restrict)
+  applications Application[]
+
+  @@index([isArchived, status])
+  @@map("job_openings")
+}
+
+model Application {
+  id               Int       @id @default(autoincrement())
+  openingId        Int       @map("opening_id")
+  candidateName    String    @map("candidate_name")
+  candidateEmail   String    @map("candidate_email")
+  source           String
+  notes            String    @default("")
+  stage            String    @default("Applied") // Applied | Screening | Interview | Offer | Hired | Rejected
+  previousStage    String?   @map("previous_stage")
+  stageUpdatedAt   DateTime  @default(now()) @map("stage_updated_at")
+  dismissedStallAt DateTime? @map("dismissed_stall_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  opening        JobOpening               @relation(fields: [openingId], references: [id], onDelete: Restrict)
+  interviewers   ApplicationInterviewer[]
+  timelineEvents TimelineEvent[]
+
+  @@index([openingId])
+  @@index([stage])
+  @@index([stageUpdatedAt])
+  @@map("applications")
+}
+
+model ApplicationInterviewer {
+  applicationId Int      @map("application_id")
+  interviewerId Int      @map("interviewer_id")
+  assignedAt    DateTime @default(now()) @map("assigned_at")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  interviewer User        @relation(fields: [interviewerId], references: [id], onDelete: Restrict)
+
+  @@id([applicationId, interviewerId])
+  @@index([interviewerId])
+  @@map("application_interviewers")
+}
+
+model TimelineEvent {
+  id            Int      @id @default(autoincrement())
+  applicationId Int      @map("application_id")
+  actorId       Int      @map("actor_id")
+  eventType     String   @map("event_type") // created | stage_change | rejected | reinstated | feedback
+  fromStage     String?  @map("from_stage")
+  toStage       String?  @map("to_stage")
+  comment       String?
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Restrict)
+  actor       User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([applicationId, createdAt])
+  @@map("timeline_events")
+}
