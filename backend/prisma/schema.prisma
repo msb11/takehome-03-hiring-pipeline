@@ -8,89 +8,142 @@ datasource db {
   directUrl = env("DIRECT_URL")
 }
 
+enum Role {
+  RECRUITER
+  INTERVIEWER
+}
+
+enum JobStatus {
+  OPEN
+  CLOSED
+}
+
+enum Stage {
+  APPLIED
+  SCREENING
+  INTERVIEW
+  OFFER
+  HIRED
+  REJECTED
+}
+
+enum EventType {
+  CREATED
+  STAGE_CHANGED
+  REJECTED
+  REINSTATED
+  FEEDBACK
+  INTERVIEWER_ASSIGNED
+  INTERVIEWER_REMOVED
+}
+
 model User {
-  id           Int      @id @default(autoincrement())
-  name         String
+  id           String   @id @default(cuid())
   email        String   @unique
   passwordHash String   @map("password_hash")
-  role         String   // 'recruiter' | 'interviewer'
+  name         String
+  role         Role
+  isActive     Boolean  @default(true) @map("is_active")
   createdAt    DateTime @default(now()) @map("created_at")
 
-  openingsCreated JobOpening[]             @relation("CreatedOpenings")
-  panelReviews    ApplicationInterviewer[]
-  timelineEvents  TimelineEvent[]
+  createdOpenings      JobOpening[]
+  assignedApplications ApplicationInterviewer[]
+  actedEvents          ApplicationEvent[]       @relation("EventActor")
+  subjectEvents        ApplicationEvent[]       @relation("EventSubject")
+  alertDismissals      AlertDismissal[]
 
   @@map("users")
 }
 
 model JobOpening {
-  id          Int      @id @default(autoincrement())
+  id          String    @id @default(cuid())
   title       String
   department  String
   description String
-  status      String   @default("open") // 'open' | 'closed'
-  isArchived  Boolean  @default(false) @map("is_archived")
-  createdById Int      @map("created_by")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  status      JobStatus @default(OPEN)
+  archivedAt  DateTime? @map("archived_at")
+  createdById String    @map("created_by")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
 
-  createdBy    User          @relation("CreatedOpenings", fields: [createdById], references: [id], onDelete: Restrict)
+  createdBy    User          @relation(fields: [createdById], references: [id], onDelete: Restrict)
   applications Application[]
 
-  @@index([isArchived, status])
+  @@index([status, archivedAt])
   @@map("job_openings")
 }
 
 model Application {
-  id               Int       @id @default(autoincrement())
-  openingId        Int       @map("opening_id")
-  candidateName    String    @map("candidate_name")
-  candidateEmail   String    @map("candidate_email")
-  source           String
-  notes            String    @default("")
-  stage            String    @default("Applied") // Applied | Screening | Interview | Offer | Hired | Rejected
-  previousStage    String?   @map("previous_stage")
-  stageUpdatedAt   DateTime  @default(now()) @map("stage_updated_at")
-  dismissedStallAt DateTime? @map("dismissed_stall_at")
-  createdAt        DateTime  @default(now()) @map("created_at")
-  updatedAt        DateTime  @updatedAt @map("updated_at")
+  id                String   @id @default(cuid())
+  jobOpeningId      String   @map("job_opening_id")
+  candidateName     String   @map("candidate_name")
+  candidateEmail    String   @map("candidate_email")
+  source            String
+  notes             String?
+  stage             Stage    @default(APPLIED)
+  rejectedFromStage Stage?   @map("rejected_from_stage")
+  stageEnteredAt    DateTime @default(now()) @map("stage_entered_at")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
 
-  opening        JobOpening               @relation(fields: [openingId], references: [id], onDelete: Restrict)
-  interviewers   ApplicationInterviewer[]
-  timelineEvents TimelineEvent[]
+  jobOpening      JobOpening               @relation(fields: [jobOpeningId], references: [id], onDelete: Restrict)
+  interviewers    ApplicationInterviewer[]
+  events          ApplicationEvent[]
+  alertDismissals AlertDismissal[]
 
-  @@index([openingId])
-  @@index([stage])
-  @@index([stageUpdatedAt])
+  // Hard unique: keeps candidate history in one place; UI prompts "view or reinstate".
+  // Remove this line if you opt for the partial unique index (excluding REJECTED) in raw SQL.
+  @@unique([jobOpeningId, candidateEmail])
+  @@index([jobOpeningId, stage])
+  @@index([stage, stageEnteredAt])
+  @@index([createdAt])
+  @@index([updatedAt])
   @@map("applications")
 }
 
 model ApplicationInterviewer {
-  applicationId Int      @map("application_id")
-  interviewerId Int      @map("interviewer_id")
+  applicationId String   @map("application_id")
+  userId        String   @map("user_id")
   assignedAt    DateTime @default(now()) @map("assigned_at")
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
-  interviewer User        @relation(fields: [interviewerId], references: [id], onDelete: Restrict)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Restrict)
 
-  @@id([applicationId, interviewerId])
-  @@index([interviewerId])
+  @@id([applicationId, userId])
+  @@index([userId])
   @@map("application_interviewers")
 }
 
-model TimelineEvent {
-  id            Int      @id @default(autoincrement())
-  applicationId Int      @map("application_id")
-  actorId       Int      @map("actor_id")
-  eventType     String   @map("event_type") // created | stage_change | rejected | reinstated | feedback
-  fromStage     String?  @map("from_stage")
-  toStage       String?  @map("to_stage")
-  comment       String?
-  createdAt     DateTime @default(now()) @map("created_at")
+model ApplicationEvent {
+  id            String    @id @default(cuid())
+  applicationId String    @map("application_id")
+  type          EventType
+  actorId       String    @map("actor_id")
+  subjectUserId String?   @map("subject_user_id")
+  fromStage     Stage?    @map("from_stage")
+  toStage       Stage?    @map("to_stage")
+  body          String?
+  createdAt     DateTime  @default(now()) @map("created_at")
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Restrict)
-  actor       User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  actor       User        @relation("EventActor", fields: [actorId], references: [id], onDelete: Restrict)
+  subjectUser User?       @relation("EventSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
 
   @@index([applicationId, createdAt])
-  @@map("timeline_events")
+  @@map("application_events")
+}
+
+model AlertDismissal {
+  id             String   @id @default(cuid())
+  applicationId  String   @map("application_id")
+  stage          Stage
+  stageEnteredAt DateTime @map("stage_entered_at")
+  dismissedById  String   @map("dismissed_by")
+  dismissedAt    DateTime @default(now()) @map("dismissed_at")
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  dismissedBy User        @relation(fields: [dismissedById], references: [id], onDelete: Restrict)
+
+  @@unique([applicationId, stageEnteredAt])
+  @@map("alert_dismissals")
 }
