@@ -91,9 +91,7 @@ model Application {
   events          ApplicationEvent[]
   alertDismissals AlertDismissal[]
 
-  // Hard unique: keeps candidate history in one place; UI prompts "view or reinstate".
-  // Remove this line if you opt for the partial unique index (excluding REJECTED) in raw SQL.
-  @@unique([jobOpeningId, candidateEmail])
+  @@index([candidateEmail])
   @@index([jobOpeningId, stage])
   @@index([stage, stageEnteredAt])
   @@index([createdAt])
@@ -130,6 +128,7 @@ model ApplicationEvent {
   subjectUser User?       @relation("EventSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
 
   @@index([applicationId, createdAt])
+  @@index([type, createdAt])
   @@map("application_events")
 }
 
