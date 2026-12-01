@@ -1,3 +1,18 @@
+/**
+ * Demo seed for the hiring pipeline.
+ *
+ * - Idempotent: users are upserted; pipeline data is only written to an EMPTY database.
+ * - Atomic: all openings/applications/events are created in ONE transaction.
+ * - Consistent: every application is built by seedApplication(), which generates the
+ *   full event chain (CREATED -> STAGE_CHANGED... -> REJECTED/REINSTATED), backdated so
+ *   timestamps agree with stageEnteredAt, createdAt and updatedAt.
+ * - Relative dates: everything is "N days before now", so alerts and charts stay
+ *   meaningful whenever a reviewer opens the app.
+ *
+ * Run against the DIRECT connection (not the pooler):  node prisma/seed.js
+ * Re-seed from scratch with:                            npx prisma migrate reset
+ * (The immutability trigger on application_events blocks deleteMany by design.)
+ */
 require('dotenv').config();
 const bcrypt = require('bcryptjs');
 const { PrismaClient } = require('@prisma/client');
@@ -5,18 +20,20 @@ const { PrismaClient } = require('@prisma/client');
 const targetUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
 const prisma = new PrismaClient({ datasources: { db: { url: targetUrl } } });
 
+// ---------------------------------------------------------------- constants
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.now();
 const PIPELINE = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED'];
 const ACTIVE_STAGES = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER'];
-const STALL_DAYS = 10; 
+const STALL_DAYS = 10; // keep in sync with the app's alert threshold constant
 const FILLER_PER_OPENING = 5;
 const DEMO_PASSWORD = process.env.SEED_PASSWORD || 'password123';
 
 const daysAgo = (d) => new Date(NOW - d * DAY);
 const idx = (stage) => PIPELINE.indexOf(stage);
 
+// "Hires this month" must stay true whenever the seed runs: clamp to the current month.
 const MONTH_START = (() => {
   const d = new Date(NOW);
   return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
@@ -24,6 +41,8 @@ const MONTH_START = (() => {
 const thisMonth = (days) =>
   Math.max(0.01, Math.min(days, (NOW - MONTH_START) / DAY - 0.02));
 
+// ------------------------------------------------- deterministic randomness
+// Seeded PRNG so every run produces the same shape of data.
 function mulberry32(seed) {
   return function () {
     seed |= 0;
@@ -52,6 +71,7 @@ const weighted = (pairs) => {
   return pairs[pairs.length - 1][0];
 };
 
+// ------------------------------------------------------------- sample text
 const FIRST = ['Aarav', 'Diya', 'Kabir', 'Meera', 'Rhea', 'Yash', 'Tara', 'Imran', 'Sneha', 'Nikhil',
   'Priyanka', 'Harsh', 'Zoya', 'Ravi', 'Anjali', 'Siddharth', 'Kriti', 'Omar', 'Lata', 'Dhruv'];
 const LAST = ['Agarwal', 'Bhatt', 'Chopra', 'Dutta', 'Eapen', 'Fernandes', 'Ghosh', 'Hegde', 'Kulkarni',
@@ -75,6 +95,7 @@ const REJECTION_REASONS = [
   'Position filled by another candidate.',
 ];
 
+// -------------------------------------------------------------------- users
 async function upsertUsers() {
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 10);
   const make = (email, name, role, isActive = true) =>
@@ -95,6 +116,7 @@ async function upsertUsers() {
   return { recruiter, recruiter2, i1, i2, i3, inactive };
 }
 
+// ------------------------------------------------------- application helper
 /**
  * Creates one application with a complete, internally consistent history.
  *
