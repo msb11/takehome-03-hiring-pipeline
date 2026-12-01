@@ -1,12 +1,12 @@
 # Decisions
 
 ## 1. Neon Postgres, with a pooled and a direct connection
-- **Status:** implemented, commit `<hash>` (CLI moved to the direct URL in `prisma.config.ts`)
+- **Status:** implemented, commit `1606b7d` (CLI moved to the direct URL in `prisma.config.ts`)
 - **Chose:** Neon, with `DATABASE_URL` (PgBouncer pooler) for the running app and `DIRECT_URL` (unpooled) for the Prisma CLI and the seed script.
 - **Rejected:** Supabase (the brief's suggestion, but nothing else in my stack depended on it), and a single connection string for everything.
 - **Why:** The pooler suits many short app requests. Migrations take DDL locks and can misbehave through PgBouncer's transaction mode.
 - **Cost I accepted:** Two env vars to keep in sync across local, Render and CI.
-- **Note:** I first ran `migrate dev` through the pooler without noticing, because the CLI follows `prisma.config.ts` rather than `directUrl` in `schema.prisma`. I caught it from the host name in the command output and fixed the config.
+- **Note:** I first assumed the CLI used `directUrl` from `schema.prisma`; the host in the `migrate dev` output showed it used the pooler. Fixed by pointing `prisma.config.ts` at `DIRECT_URL`, and verified by checking the host in `migrate status`.
 
 ## 2. Native Postgres enums instead of string columns
 - **Status:** implemented
@@ -16,7 +16,7 @@
 - **Cost I accepted:** Adding a stage needs a migration. For a fixed hiring pipeline I want that friction.
 
 ## 3. Current state on `applications`, plus an append-only event log
-- **Status:** implemented in the schema; the transition service that keeps them in sync is `planned`
+- **Status:** implemented, commits `908c02b`, `401d0b7`
 - **Chose:** Store `stage` and `stage_entered_at` on `applications`, and write every change to `application_events` in the same transaction.
 - **Rejected:** Deriving the current stage from the latest event on every read (needs a subquery or window function per row in the list, funnel counts and stall query), and event-sourcing with a full replay.
 - **Why:** The list endpoint filters, sorts and counts by stage constantly. Reads should be a plain indexed column.
@@ -30,7 +30,7 @@
 - **Cost I accepted:** The dismissal must store the exact timestamp read from the application row, because a recomputed value could differ by precision. Also an extra `stage` column that is redundant, kept for a readable audit trail.
 
 ## 5. Candidate details embedded on `applications`; partial unique index per opening
-- **Status:** implemented
+- **Status:** implemented, commits `b33560f`, `401d0b7`
 - **Chose:** `candidate_name` and `candidate_email` live on `applications` (with `candidate_email` indexed and lowercased via `CHECK` plus Express), and uniqueness per opening is enforced via a PostgreSQL partial unique index on `(job_opening_id, candidate_email) WHERE stage <> 'REJECTED'`.
 - **Rejected:** A separate `candidates` table (the cleaner model for deduplication), and an unconditional `unique(job_opening_id, candidate_email)` constraint (initially considered to force in-place reinstatement).
 - **Why:** Reinstating an existing row fits a short-term mistaken rejection, but breaks when a candidate is rejected and reapplies months later—they need a fresh application ID, stage timeline, and panel instead of mutating a closed record. The partial unique index blocks duplicate active applications to the same opening while letting a rejected candidate submit a new application later, with prior attempts across the same or other openings still findable via indexed lowercase `candidate_email` (including Kavita Rao's cross-opening case in the seed).
@@ -44,35 +44,35 @@
 - **Cost I accepted:** A less visual pipeline view. The dashboard's per-stage breakdown covers the "see the funnel at a glance" need.
 
 ## 7. Reinstating resets `stage_entered_at`
-- **Status:** planned
+- **Status:** implemented, commit `908c02b`
 - **Chose:** A reinstated application restores `rejected_from_stage` and sets `stage_entered_at` to the reinstatement time.
 - **Rejected:** Preserving the original `stage_entered_at`.
 - **Why:** Otherwise a candidate rejected months ago would reappear as instantly "stalled" for no reason a recruiter could act on.
 - **Cost I accepted:** Time spent in the stage before rejection is not counted. The timeline still has the full history.
 
 ## 8. Database-level guardrails in a hand-written migration
-- **Status:** implemented and verified, commit `<hash>`
+- **Status:** implemented and verified, commit `704e491`
 - **Chose:** A separate `db_constraints` migration with CHECK constraints and triggers: lowercase emails, `rejected_from_stage` consistency, required fields per event type, interviewer-only panels, and append-only `application_events`.
 - **Rejected:** Relying only on application checks, and "we just don't expose an edit endpoint" for immutability.
 - **Why:** The brief says history cannot be rewritten. A promise in the API layer does not stop a bug or a direct query. I proved each rule by running the violating SQL against Neon (see `schema.md`).
 - **Cost I accepted:** Triggers and CHECKs are invisible to Prisma and need hand-written SQL. The table owner can still drop a trigger, so this protects against bugs, not a malicious owner (a restricted app role would, and is a next step). `TRUNCATE` is blocked too, so re-seeding uses `prisma migrate reset`.
 
 ## 9. One seed helper that builds history from a target state
-- **Status:** implemented, commit `<hash>`
+- **Status:** implemented, commits `7d81230`, `b646e32`
 - **Chose:** `seedApplication()` takes a final stage, ages and a panel, and generates the whole event chain with backdated timestamps. The seed runs in one transaction, uses dates relative to now, and refuses to run with `NODE_ENV=production` unless overridden.
 - **Rejected:** Hand-writing events per application (my first seed did this and produced a timeline saying "moved today" while the stall alert said "12 days"), and fixed calendar dates that would go stale.
 - **Why:** The demo has to show the system doing something, and a timeline that contradicts the data would look like a bug.
 - **Cost I accepted:** The helper is more code than a few inserts, and the seed only runs on an empty database.
 
 ## 10. Stateless JWT auth with an `isActive` check on every request
-- **Status:** planned
+- **Status:** implemented, commit `908c02b`
 - **Chose:** JWTs, no sessions table, and the auth middleware loads the user and rejects the request if `is_active` is false.
 - **Rejected:** Server-side sessions, and checking `is_active` only at login.
 - **Why:** No session store to host on a free tier. Checking on every request means a deactivated user stops working immediately instead of when the token expires.
 - **Cost I accepted:** One extra primary-key lookup per request, and no way to revoke a single token other than deactivating the user.
 
 ## 11. Conditional `updateMany` for concurrency, not a version column
-- **Status:** planned
+- **Status:** implemented, commit `908c02b`
 - **Chose:** Move stages with `UPDATE ... WHERE id = ? AND stage = ?`. Zero rows updated means someone else moved it first: HTTP 409 for a single move, a per-candidate "refused: stage changed" result inside a bulk action.
 - **Rejected:** A `version` column (and doing both).
 - **Why:** The conflict that matters is two people moving the same candidate. The stage in the `WHERE` clause catches exactly that with no extra column.
