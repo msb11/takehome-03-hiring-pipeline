@@ -1,14 +1,19 @@
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const prisma = require('./prisma');
 const { corsOrigins } = require('./config');
 const { authenticate } = require('./middleware/auth');
 const { errorHandler, notFoundHandler } = require('./middleware/errorHandler');
+const requestLogger = require('./middleware/requestLogger');
 const authRoutes = require('./routes/auth');
 const applicationRoutes = require('./routes/applications');
+const openingRoutes = require('./routes/openings');
 
 const app = express();
-app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(helmet()); 
+app.use(requestLogger);
 app.use(cors({ origin: corsOrigins }));
 app.use(express.json({ limit: '100kb' }));
 
@@ -18,8 +23,8 @@ app.get('/api/health', async (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
-// Everything below requires a valid, active user. Role checks happen per route.
 app.use('/api/applications', authenticate, applicationRoutes);
+app.use('/api/openings', authenticate, openingRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

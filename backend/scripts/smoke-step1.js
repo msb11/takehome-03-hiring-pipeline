@@ -1,13 +1,8 @@
-/**
- * End-to-end check of auth, roles and transitions against the running API and the seeded database.
- *   node scripts/smoke-step1.js            read-only checks (refusals never write)
- *   node scripts/smoke-step1.js --mutate   also reinstates then re-rejects Dev Malhotra (state restored;
- *                                          the timeline gains two events, which is expected and permanent)
- */
 require('dotenv').config({ quiet: true });
+const jwt = require('jsonwebtoken');
 const prisma = require('../src/prisma');
 
-const BASE = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
+const BASE = process.env.BASE_URL || `http://localhost:${process.env.PORT || 4000}`;
 const mutate = process.argv.includes('--mutate');
 let failures = 0;
 
@@ -18,7 +13,7 @@ async function call(method, path, { token, body } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   });
   let json = null;
-  try { json = await res.json(); } catch { /* empty body */ }
+  try { json = await res.json(); } catch {}
   return { status: res.status, json };
 }
 
@@ -32,7 +27,16 @@ const byEmail = (email, stage) =>
   prisma.application.findFirst({ where: { candidateEmail: email, ...(stage ? { stage } : {}) } });
 
 async function main() {
-  check('health', (await call('GET', '/api/health')).status === 200);
+  const healthRes = await fetch(BASE + '/api/health');
+  check('health', healthRes.status === 200);
+  check('security headers on, X-Powered-By hidden',
+    healthRes.headers.get('x-content-type-options') === 'nosniff' && !healthRes.headers.get('x-powered-by'));
+
+  const badJsonRes = await fetch(BASE + '/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{bad json',
+  });
+  const badJson = await badJsonRes.json().catch(() => null);
+  check('malformed JSON is a clean 400', badJsonRes.status === 400 && badJson?.error?.code === 'INVALID_JSON', badJson);
 
   const rec = await login('recruiter@demo.com');
   const int = await login('interviewer1@demo.com');
@@ -44,6 +48,13 @@ async function main() {
   check('no token is 401', (await call('GET', '/api/auth/me')).status === 401);
   const me = await call('GET', '/api/auth/me', { token: rec.json.token });
   check('/me returns the recruiter role', me.json?.user?.role === 'RECRUITER', me);
+
+  const forgedWrongSecret = jwt.sign({ sub: me.json.user.id }, 'not-the-real-secret');
+  check('token signed with the wrong secret is 401',
+    (await call('GET', '/api/auth/me', { token: forgedWrongSecret })).status === 401);
+  const forgedNone = jwt.sign({ sub: me.json.user.id }, '', { algorithm: 'none' });
+  check('unsigned (alg "none") token is 401',
+    (await call('GET', '/api/auth/me', { token: forgedNone })).status === 401);
 
   const rohan = await byEmail('rohan.mehta@example.com');
   const tanvi = await byEmail('tanvi.desai@example.com');

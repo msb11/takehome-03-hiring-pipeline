@@ -1,18 +1,3 @@
-/**
- * Demo seed for the hiring pipeline.
- *
- * - Idempotent: users are upserted; pipeline data is only written to an EMPTY database.
- * - Atomic: all openings/applications/events are created in ONE transaction.
- * - Consistent: every application is built by seedApplication(), which generates the
- *   full event chain (CREATED -> STAGE_CHANGED... -> REJECTED/REINSTATED), backdated so
- *   timestamps agree with stageEnteredAt, createdAt and updatedAt.
- * - Relative dates: everything is "N days before now", so alerts and charts stay
- *   meaningful whenever a reviewer opens the app.
- *
- * Run against the DIRECT connection (not the pooler):  node prisma/seed.js
- * Re-seed from scratch with:                            npx prisma migrate reset
- * (The immutability trigger on application_events blocks deleteMany by design.)
- */
 require('dotenv').config();
 const bcrypt = require('bcryptjs');
 const { PrismaClient } = require('@prisma/client');
@@ -20,29 +5,23 @@ const { PrismaClient } = require('@prisma/client');
 const targetUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
 const prisma = new PrismaClient({ datasources: { db: { url: targetUrl } } });
 
-// ---------------------------------------------------------------- constants
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.now();
 const PIPELINE = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED'];
 const ACTIVE_STAGES = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER'];
-const STALL_DAYS = 10; // keep in sync with the app's alert threshold constant
+const STALL_DAYS = 10;
 const FILLER_PER_OPENING = 5;
 const DEMO_PASSWORD = process.env.SEED_PASSWORD || 'password123';
 
 const daysAgo = (d) => new Date(NOW - d * DAY);
 const idx = (stage) => PIPELINE.indexOf(stage);
-
-// "Hires this month" must stay true whenever the seed runs: clamp to the current month.
 const MONTH_START = (() => {
   const d = new Date(NOW);
   return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
 })();
 const thisMonth = (days) =>
   Math.max(0.01, Math.min(days, (NOW - MONTH_START) / DAY - 0.02));
-
-// ------------------------------------------------- deterministic randomness
-// Seeded PRNG so every run produces the same shape of data.
 function mulberry32(seed) {
   return function () {
     seed |= 0;
@@ -71,7 +50,6 @@ const weighted = (pairs) => {
   return pairs[pairs.length - 1][0];
 };
 
-// ------------------------------------------------------------- sample text
 const FIRST = ['Aarav', 'Diya', 'Kabir', 'Meera', 'Rhea', 'Yash', 'Tara', 'Imran', 'Sneha', 'Nikhil',
   'Priyanka', 'Harsh', 'Zoya', 'Ravi', 'Anjali', 'Siddharth', 'Kriti', 'Omar', 'Lata', 'Dhruv'];
 const LAST = ['Agarwal', 'Bhatt', 'Chopra', 'Dutta', 'Eapen', 'Fernandes', 'Ghosh', 'Hegde', 'Kulkarni',
@@ -95,7 +73,6 @@ const REJECTION_REASONS = [
   'Position filled by another candidate.',
 ];
 
-// -------------------------------------------------------------------- users
 async function upsertUsers() {
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 10);
   const make = (email, name, role, isActive = true) =>
@@ -115,20 +92,6 @@ async function upsertUsers() {
   ]);
   return { recruiter, recruiter2, i1, i2, i3, inactive };
 }
-
-// ------------------------------------------------------- application helper
-/**
- * Creates one application with a complete, internally consistent history.
- *
- * spec.stage          final stage: APPLIED | SCREENING | INTERVIEW | OFFER | HIRED | REJECTED
- * spec.rejectedFrom   required when stage === 'REJECTED' (the stage it was rejected from)
- * spec.reinstated     true => was rejected from `stage`, then reinstated back to it
- * spec.createdDaysAgo when the application was received
- * spec.daysInStage    days since the latest stage change (ignored for plain APPLIED)
- * spec.panel          interviewer users assigned to the application
- * spec.feedback       [{ by: user, text }] — author must be on the panel
- * spec.dismissed      true => a recruiter dismissed the stalled alert for the current stall
- */
 async function seedApplication(tx, ctx, spec) {
   const {
     opening, name, email, source, notes = null, stage, rejectedFrom = null,
@@ -143,7 +106,6 @@ async function seedApplication(tx, ctx, spec) {
 
   const peak = stage === 'REJECTED' ? rejectedFrom : stage;
 
-  // 1. The ordered list of state changes after creation.
   const moves = [];
   for (let i = 1; i <= idx(peak); i++) {
     moves.push({ type: 'STAGE_CHANGED', fromStage: PIPELINE[i - 1], toStage: PIPELINE[i] });
@@ -155,7 +117,6 @@ async function seedApplication(tx, ctx, spec) {
     moves.push({ type: 'REINSTATED', fromStage: 'REJECTED', toStage: peak });
   }
 
-  // 2. Timestamps: the last move lands exactly on stageEnteredAt; earlier moves are spread evenly.
   const createdAt = daysAgo(createdDaysAgo);
   if (moves.length > 0 && daysInStage >= createdDaysAgo) {
     throw new Error(`${name}: daysInStage (${daysInStage}) must be < createdDaysAgo (${createdDaysAgo})`);
@@ -178,7 +139,6 @@ async function seedApplication(tx, ctx, spec) {
     });
   });
 
-  // 3. Interview panel: assignment rows + matching timeline events.
   const assignedAt = new Date(Math.min(createdAt.getTime() + HOUR, NOW));
   for (const user of panel) {
     events.push({
@@ -189,7 +149,6 @@ async function seedApplication(tx, ctx, spec) {
     });
   }
 
-  // 4. Feedback: always after assignment, never in the future, authored by a panelist.
   const panelIds = new Set(panel.map((u) => u.id));
   const feedbackBase = Math.max(assignedAt.getTime() + HOUR, createdAt.getTime() + span / 2);
   feedback.forEach((f, i) => {
@@ -202,7 +161,6 @@ async function seedApplication(tx, ctx, spec) {
     });
   });
 
-  // 5. updatedAt = most recent thing that happened to the application.
   const updatedAt = new Date(Math.max(...events.map((e) => e.createdAt.getTime())));
 
   const finalStage = stage;
@@ -240,7 +198,7 @@ async function seedApplication(tx, ctx, spec) {
       data: {
         applicationId: app.id,
         stage: finalStage,
-        stageEnteredAt, // the exact value stored on the application row
+        stageEnteredAt,
         dismissedById: ctx.recruiters[0].id,
         dismissedAt: new Date(Math.min(stageEnteredAt.getTime() + (STALL_DAYS + 1) * DAY, NOW - HOUR)),
       },
@@ -249,7 +207,6 @@ async function seedApplication(tx, ctx, spec) {
   return app;
 }
 
-// ------------------------------------------------------------ filler data
 let emailSeq = 1;
 function fillerSpec(ctx, opening) {
   const first = pick(FIRST);
@@ -270,7 +227,6 @@ function fillerSpec(ctx, opening) {
     feedback: [],
   };
 
-  // Filler stays under the stall threshold on purpose; stalled cases are hand-written below.
   if (stage === 'APPLIED') {
     spec.createdDaysAgo = round1(0.5 + rand() * 8);
   } else if (stage === 'HIRED') {
@@ -295,13 +251,12 @@ function fillerSpec(ctx, opening) {
 }
 const round1 = (n) => Math.round(n * 10) / 10;
 
-// -------------------------------------------------------------------- main
 async function main() {
   if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PRODUCTION_SEED !== 'true') {
     throw new Error('Refusing to seed with NODE_ENV=production. Set ALLOW_PRODUCTION_SEED=true to override.');
   }
   try {
-    console.log(`Seeding database host: ${new URL(targetUrl).hostname}`); // never print credentials
+    console.log(`Seeding database host: ${new URL(targetUrl).hostname}`);
   } catch {
     console.log('Seeding database (could not parse connection URL for display)');
   }
@@ -323,7 +278,6 @@ async function main() {
 
   await prisma.$transaction(
     async (tx) => {
-      // ---- job openings (open x5, closed x1, archived x1)
       const mk = (key, title, department, description, extra = {}, ageDays = 92) =>
         tx.jobOpening
           .create({
@@ -351,7 +305,6 @@ async function main() {
       const ctx = { recruiters: [recruiter, recruiter2], interviewers };
       const add = (spec) => seedApplication(tx, ctx, spec);
 
-      // ---- showcase: stalled alerts (5 firing + 1 dismissed)
       await add({ opening: open.backend, name: 'Rohan Mehta', email: 'rohan.mehta@example.com', source: 'LinkedIn',
         stage: 'SCREENING', createdDaysAgo: 16, daysInStage: 12, panel: [i1] });
       await add({ opening: open.backend, name: 'Ananya Iyer', email: 'ananya.iyer@example.com', source: 'Referral',
@@ -369,7 +322,6 @@ async function main() {
       await add({ opening: open.support, name: 'Pooja Nair', email: 'pooja.nair@example.com', source: 'Referral',
         stage: 'INTERVIEW', createdDaysAgo: 22, daysInStage: 12, panel: [i1, i3] });
 
-      // ---- showcase: reinstatement + rejections
       await add({ opening: open.backend, name: 'Sameer Khan', email: 'sameer.khan@example.com', source: 'LinkedIn',
         stage: 'INTERVIEW', reinstated: true, createdDaysAgo: 45, daysInStage: 3, panel: [i1, i2],
         feedback: [fb(i2, 'Reconsidered after a stronger take-home. Worth a second look.')] });
@@ -379,7 +331,6 @@ async function main() {
       await add({ opening: open.sdr, name: 'Dev Malhotra', email: 'dev.malhotra@example.com', source: 'Cold outreach',
         stage: 'REJECTED', rejectedFrom: 'APPLIED', createdDaysAgo: 20, daysInStage: 15 });
 
-      // ---- showcase: hires this month
       await add({ opening: open.backend, name: 'Aditi Rao', email: 'aditi.rao@example.com', source: 'Referral',
         stage: 'HIRED', createdDaysAgo: 50, daysInStage: thisMonth(4), panel: [i1, i2],
         feedback: [fb(i1, POSITIVE_FEEDBACK[0]), fb(i2, POSITIVE_FEEDBACK[1])] });
@@ -387,7 +338,6 @@ async function main() {
         stage: 'HIRED', createdDaysAgo: 60, daysInStage: thisMonth(9), panel: [i2],
         feedback: [fb(i2, POSITIVE_FEEDBACK[2])] });
 
-      // ---- showcase: interviews this week (different, overlapping panels)
       await add({ opening: open.frontend, name: 'Neel Shah', email: 'neel.shah@example.com', source: 'LinkedIn',
         stage: 'INTERVIEW', createdDaysAgo: 14, daysInStage: 1, panel: [i1] });
       await add({ opening: open.ae, name: 'Sara George', email: 'sara.george@example.com', source: 'Job board',
@@ -397,14 +347,12 @@ async function main() {
       await add({ opening: open.support, name: 'Divya Menon', email: 'divya.menon@example.com', source: 'Referral',
         stage: 'INTERVIEW', createdDaysAgo: 8, daysInStage: 3, panel: [i3] });
 
-      // ---- showcase: a reapplicant — rejected in the archived opening, applying again elsewhere
       await add({ opening: open.analyst, name: 'Kavita Rao', email: 'kavita.rao@example.com', source: 'Career fair',
         stage: 'REJECTED', rejectedFrom: 'INTERVIEW', createdDaysAgo: 100, daysInStage: 70, panel: [i2],
         feedback: [fb(i2, 'Good analytical skills but SQL was too weak for the role at the time.')] });
       await add({ opening: open.support, name: 'Kavita Rao', email: 'kavita.rao@example.com', source: 'Careers page',
         stage: 'APPLIED', createdDaysAgo: 5, notes: 'Reapplicant: previously interviewed for Junior Data Analyst.' });
 
-      // ---- showcase: archived + closed openings (terminal stages only, so no stale alerts)
       await add({ opening: open.analyst, name: 'Mohit Jain', email: 'mohit.jain@example.com', source: 'Job board',
         stage: 'HIRED', createdDaysAgo: 105, daysInStage: 60, panel: [inactive, i1],
         feedback: [fb(inactive, 'Excellent. Strong yes from me.'), fb(i1, POSITIVE_FEEDBACK[1])],
@@ -423,7 +371,6 @@ async function main() {
         stage: 'REJECTED', rejectedFrom: 'INTERVIEW', createdDaysAgo: 75, daysInStage: 45, panel: [i1],
         feedback: [fb(i1, NEGATIVE_FEEDBACK[1])] });
 
-      // ---- filler: a realistic spread across the five open openings
       for (const key of ['backend', 'frontend', 'ae', 'sdr', 'support']) {
         for (let n = 0; n < FILLER_PER_OPENING; n++) {
           await add(fillerSpec(ctx, open[key]));
@@ -433,7 +380,6 @@ async function main() {
     { timeout: 300000, maxWait: 30000 },
   );
 
-  // ---- summary
   const byStage = await prisma.application.groupBy({ by: ['stage'], _count: { _all: true } });
   const stalled = await prisma.application.count({
     where: { stage: { in: ACTIVE_STAGES }, stageEnteredAt: { lt: daysAgo(STALL_DAYS) } },

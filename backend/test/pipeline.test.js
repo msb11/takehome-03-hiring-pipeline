@@ -1,8 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { planTransition } = require('../src/domain/pipeline');
-
-// Apply a plan to a plain object, the way the service applies it to the database row.
 const apply = (app, plan) => ({ ...app, stage: plan.toStage, rejectedFromStage: plan.rejectedFromStage });
 const app = (stage, rejectedFromStage = null) => ({ stage, rejectedFromStage });
 

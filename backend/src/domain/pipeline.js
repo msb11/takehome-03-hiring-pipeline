@@ -1,12 +1,8 @@
-/**
- * Pure pipeline rules. No database, no Express: given an application's current state and a
- * requested action, return what should change, or throw an AppError explaining why not.
- * Every path that moves a stage (single move, bulk, reinstate) goes through planTransition.
- */
 const { badRequest, invalidTransition } = require('../errors');
 
 const PIPELINE = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED'];
 const ALL_STAGES = [...PIPELINE, 'REJECTED'];
+const ACTIVE_STAGES = PIPELINE.slice(0, -1);
 
 const label = (stage) => stage.charAt(0) + stage.slice(1).toLowerCase();
 
@@ -34,12 +30,6 @@ function planReject(app, reason) {
     body: text || null,
   };
 }
-
-/**
- * app:     { stage, rejectedFromStage }
- * request: { type: 'ADVANCE' } | { type: 'MOVE', toStage } | { type: 'REJECT', reason? } | { type: 'REINSTATE' }
- * returns: { eventType, fromStage, toStage, rejectedFromStage, body }
- */
 function planTransition(app, request) {
   const { stage, rejectedFromStage } = app;
 
@@ -111,4 +101,4 @@ function planMove(stage, rejectedFromStage, to, isAdvance) {
   return stageChange(stage, to);
 }
 
-module.exports = { PIPELINE, ALL_STAGES, nextStage, planTransition };
+module.exports = { PIPELINE, ALL_STAGES, ACTIVE_STAGES, nextStage, planTransition };

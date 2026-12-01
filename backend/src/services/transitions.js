@@ -1,10 +1,3 @@
-/**
- * The only code that changes an application's stage. One transaction does three things together:
- *   1. conditional UPDATE ... WHERE id = ? AND stage = <stage we read>  (0 rows => someone else moved it)
- *   2. reset stage_entered_at (this is what the stalled-alert logic keys on)
- *   3. append the timeline event
- * Bulk actions call this once per application and report each outcome separately.
- */
 const { Prisma } = require('@prisma/client');
 const prisma = require('../prisma');
 const { notFound, conflict } = require('../errors');
@@ -25,9 +18,6 @@ async function transitionApplication({ applicationId, request, actorId }) {
         if (!app) throw notFound('Application not found');
 
         const plan = planTransition(app, request);
-
-        // Reinstating makes this row "active" again. The partial unique index allows only ONE
-        // active application per (opening, email), so check first to give a useful message.
         if (plan.eventType === 'REINSTATED') {
           const active = await tx.application.findFirst({
             where: {
@@ -74,11 +64,10 @@ async function transitionApplication({ applicationId, request, actorId }) {
 
         return tx.application.findUnique({ where: { id: app.id } });
       },
-      { timeout: 15000 },
+     { maxWait: 10000, timeout: 15000 },
     );
   } catch (err) {
-    // Race backstop: another request created an active sibling between our check and our update.
-    if (
+    if(
       request.type === 'REINSTATE' &&
       err instanceof Prisma.PrismaClientKnownRequestError &&
       err.code === 'P2002'
