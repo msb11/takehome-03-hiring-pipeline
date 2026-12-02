@@ -127,6 +127,62 @@
 - **Why:** Guarantees consistent copy across the UI, API responses, and tests with zero client-side duplication.
 - **Cost I accepted:** Slightly larger JSON payloads on `/timeline`.
 
+## 19. Per-item transactions for bulk actions instead of one batch transaction
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Run each candidate transition inside its own independent database transaction via `transitionWithPlan`.
+- **Rejected:** Wrapping the entire bulk array in a single transaction.
+- **Why:** The requirement demands partial success and per-candidate refusal reasons; a single transaction would roll back valid moves whenever one selected candidate is already rejected or hired.
+- **Cost I accepted:** More transaction round trips ($4$ per existing candidate) instead of one combined write.
+
+## 20. Always return HTTP 200 with per-item outcomes on valid bulk requests
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Return `200 OK` with `{ succeeded, refused, results }` whenever the request payload is valid, even if every item is refused. Reserve `400` for malformed input and `401`/`403` for auth failures.
+- **Rejected:** Returning `207 Multi-Status` or `422` when some items fail.
+- **Why:** A uniform `200` response lets the frontend render the per-candidate results dialog cleanly without special-casing error branches.
+- **Cost I accepted:** Callers must inspect `refused` and each item's `status` rather than relying on the HTTP status code alone.
+
+## 21. Cap bulk batches at 100 IDs, deduplicate input, and prefetch before transitioning
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Enforce 1–100 IDs per request, deduplicate trimmed IDs while reporting `duplicatesIgnored`, and run one `findMany` prefetch so nonexistent IDs short-circuit as `NOT_FOUND` without opening transactions.
+- **Rejected:** Unbounded batch sizes or firing transactions blindly for unknown IDs.
+- **Why:** Caps worst-case request latency and avoids wasting database connections on invalid IDs.
+- **Cost I accepted:** One extra `SELECT ... WHERE id IN (...)` query per bulk request.
+
+## 22. Concurrency limit of 3 and per-item `INTERNAL` error isolation
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Process bulk items with a worker pool capped at `BULK_CONCURRENCY = 3`, preserving input order and catching unexpected errors as `INTERNAL` refusals with a generic message.
+- **Rejected:** Sequential execution (too slow over remote latency) and unbounded `Promise.all` (risks exhausting Neon pooler connections).
+- **Why:** Concurrency 3 cuts wall-clock latency roughly 3x while staying well within free-tier connection limits, and isolating unexpected errors prevents a `500` after earlier candidates already committed.
+- **Cost I accepted:** Slight additional worker-pool code in `src/lib/concurrency.js`.
+
+## 23. Bulk transitions reuse single-move domain rules verbatim
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Route bulk advance (`{ type: 'ADVANCE' }`) and bulk reject (`{ type: 'REJECT', reason }`) through `planTransition` and `transitionWithPlan`.
+- **Rejected:** Separate bulk-only transition rules.
+- **Why:** Guarantees single moves and bulk moves enforce identical stage progression, rejection-from-any-stage, concurrency (`STAGE_CONFLICT`), and timeline event rules.
+- **Cost I accepted:** Each candidate runs a full transition cycle.
+
+## 24. Export "open applications" as active stages in non-archived openings
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Filter `GET /api/exports/pipeline.csv` to `stage IN ('APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER')` and `jobOpening.archivedAt IS NULL` (including `CLOSED` openings while excluding `HIRED`, `REJECTED`, and archived openings).
+- **Rejected:** Exporting terminal stages (`HIRED`/`REJECTED`) or archived openings.
+- **Why:** Matches the assignment's definition of a live pipeline snapshot of active candidates.
+- **Cost I accepted:** Closed openings with unclosed candidates still appear until those candidates are hired, rejected, or the opening is archived.
+
+## 25. CSV export formatting: UTF-8 BOM, CRLF, and formula-injection guard
+- **Status:** implemented, commit `a2d08aa`
+- **Chose:** Prepend `\uFEFF` (UTF-8 BOM), terminate every line with `\r\n` (RFC 4180), and prefix any text cell starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading single quote `'` while leaving numbers and ISO dates unguarded.
+- **Rejected:** Plain LF line endings or unescaped user text.
+- **Why:** Excel on Windows misreads UTF-8 without a BOM and executes formulas injected into candidate names.
+- **Cost I accepted:** Guarded text cells gain a visible leading apostrophe when opened in plain-text editors.
+
+## 26. Mount `/api/applications/bulk` before `/api/applications` and isolate `/api/exports`
+- **Status:** implemented, commit `a2d08aa` (no schema or migration changes)
+- **Chose:** Register `/api/applications/bulk` ahead of `/api/applications` and mount `/api/exports/pipeline.csv` under its own `/api/exports` router, exposing `Content-Disposition` via CORS.
+- **Rejected:** Putting bulk routes at the bottom of `routes/applications.js` or serving CSV from `/api/applications/export.csv`.
+- **Why:** Prevents Express from matching `"bulk"` or `"export.csv"` against parameterized `/:id` routes.
+- **Cost I accepted:** Two small dedicated route files (`routes/bulk.js`, `routes/exports.js`).
+
 ---
 
 ## Smaller decisions
