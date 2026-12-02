@@ -59,3 +59,21 @@ I used AI as a pair-programming and verification tool during backend development
 - **What I did about it:**
   - Performed a two-step rename through a temporary filename (`timeLine.js` -> `timeline.tmp.js` -> `timeline.js`), verified Git's index via `git ls-files "*timeline*"` so Windows Git did not retain cached uppercase paths, and reloaded VS Code's language server to clear the stale file root.
   - Verified syntax with `node --check`, ran all 42 unit tests (`npm test`, including router-stack reflection confirming zero `PUT`/`PATCH`/`DELETE` routes on timeline or feedback paths), and executed all 47 read/write smoke checks (`--mutate`) verifying that PostgreSQL triggers reject direct `UPDATE`, `DELETE`, and `TRUNCATE` calls on `application_events`.
+
+### 8. Implementing Bulk Stage Transitions and Pipeline CSV Export
+> "Implement bulk advance (`POST /api/applications/bulk/advance`), bulk reject (`POST /api/applications/bulk/reject`), and CSV export (`GET /api/exports/pipeline.csv`) with bounded concurrency, per-candidate outcomes, RFC 4180 quoting, and formula-injection protection."
+
+- **What I got back:** Pure helpers (`src/lib/csv.js`, `src/lib/concurrency.js`, `src/domain/bulk.js`, `src/domain/pipelineexport.js`), `transitionWithPlan` refactored out of `src/services/transitions.js`, bulk/export services and routes, 15 new unit tests (57 total), and an end-to-end smoke script (`scripts/smoke-batchC.js`).
+- **What I corrected:**
+  - Verified that `/api/applications/bulk` is mounted before `/api/applications` in `src/app.js` so Express does not treat `"bulk"` as an `:id` parameter, and that `Content-Disposition` is listed in `exposedHeaders` for CORS downloads.
+  - Confirmed that `escapeCell` guards formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) only on string cells while leaving numeric `days_in_stage` and ISO timestamps unguarded.
+
+### 9. Fixing UTF-8 BOM Verification in `fetch()` During CSV Smoke Testing
+> "Write an end-to-end smoke script verifying the CSV export response headers, UTF-8 BOM prefix, CRLF line endings, and formula-injection quoting."
+
+- **What went wrong:**
+  1. The smoke test checked `csvRes.text.startsWith('\uFEFF')` after calling `await res.text()`. Under the WHATWG Fetch specification, `res.text()` automatically decodes UTF-8 and strips a leading BOM (`0xEF 0xBB 0xBF`), causing the BOM check to report `bom: false` even though Express sent the BOM bytes on the wire.
+  2. The initial verification summary expected 58 unit tests instead of the actual 57 (`42 + 15`).
+- **What I did about it:**
+  - Updated `fetchCsv` in `scripts/smoke-batchC.js` to read raw response bytes via `Buffer.from(await res.arrayBuffer())` and inspect `bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf` directly before decoding to UTF-8, confirming all 27 read-only and 38 `--mutate` smoke checks passed.
+  - Audited all `test(...)` blocks across the 5 new unit test files (`3 + 2 + 3 + 3 + 4 = 15`) to confirm full coverage across all 57 passing unit tests.
