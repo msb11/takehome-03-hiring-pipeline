@@ -7,7 +7,7 @@ const activeExistsMessage =
   'Cannot reinstate: this candidate already has an active application for the same opening. ' +
   'Work with that application instead, or reject it first.';
 
-async function transitionApplication({ applicationId, request, actorId }) {
+async function transitionWithPlan({ applicationId, request, actorId }) {
   try {
     return await prisma.$transaction(
       async (tx) => {
@@ -62,12 +62,13 @@ async function transitionApplication({ applicationId, request, actorId }) {
           },
         });
 
-        return tx.application.findUnique({ where: { id: app.id } });
+        const application = await tx.application.findUnique({ where: { id: app.id } });
+        return { application, plan };
       },
-     { maxWait: 10000, timeout: 15000 },
+      { maxWait: 10000, timeout: 15000 },
     );
   } catch (err) {
-    if(
+    if (
       request.type === 'REINSTATE' &&
       err instanceof Prisma.PrismaClientKnownRequestError &&
       err.code === 'P2002'
@@ -78,4 +79,6 @@ async function transitionApplication({ applicationId, request, actorId }) {
   }
 }
 
-module.exports = { transitionApplication };
+const transitionApplication = (args) => transitionWithPlan(args).then((r) => r.application);
+
+module.exports = { transitionApplication, transitionWithPlan };

@@ -7,15 +7,17 @@ const { authenticate } = require('./middleware/auth');
 const { errorHandler, notFoundHandler } = require('./middleware/errorHandler');
 const requestLogger = require('./middleware/requestLogger');
 const authRoutes = require('./routes/auth');
+const bulkRoutes = require('./routes/bulk');
 const applicationRoutes = require('./routes/applications');
 const openingRoutes = require('./routes/openings');
 const interviewerRoutes = require('./routes/interviewers');
+const exportRoutes = require('./routes/exports');
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(helmet()); 
+app.use(helmet());
 app.use(requestLogger);
-app.use(cors({ origin: corsOrigins }));
+app.use(cors({ origin: corsOrigins, exposedHeaders: ['Content-Disposition'] }));
 app.use(express.json({ limit: '100kb' }));
 
 app.get('/api/health', async (req, res) => {
@@ -24,9 +26,11 @@ app.get('/api/health', async (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/applications/bulk', authenticate, bulkRoutes);
 app.use('/api/applications', authenticate, applicationRoutes);
 app.use('/api/openings', authenticate, openingRoutes);
 app.use('/api/interviewers', authenticate, interviewerRoutes);
+app.use('/api/exports', authenticate, exportRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);
