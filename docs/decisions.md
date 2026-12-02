@@ -78,6 +78,55 @@
 - **Why:** The conflict that matters is two people moving the same candidate. The stage in the `WHERE` clause catches exactly that with no extra column.
 - **Cost I accepted:** Concurrent edits to notes or candidate details are last-write-wins.
 
+## 12. Panel assignment rules and active-interviewer constraints
+- **Status:** implemented, commit `cdf9650` (no schema change required)
+- **Chose:** Allow recruiters to assign/remove interviewers at any application stage or opening state, while pre-checking in the service that the target user exists (`404`), has role `INTERVIEWER` (`422 NOT_AN_INTERVIEWER`), and has `isActive = true` (`422 INTERVIEWER_INACTIVE`).
+- **Rejected:** Relying on the PostgreSQL trigger to reject non-interviewers, or blocking panel edits on closed/archived openings.
+- **Why:** Database triggers emit raw SQL errors rather than clean `422` domain codes, and recruiters still need to record panel adjustments on closed or archived roles.
+- **Cost I accepted:** Two extra `findUnique` lookups before inserting the panel row.
+
+## 13. Feedback restricted strictly to currently assigned interviewers
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** Only active `INTERVIEWER` users currently in `application_interviewers` for that application can call `POST /api/applications/:id/feedback`, allowed at any stage (including `REJECTED` and `HIRED`). Recruiters receive `403`, and unassigned or removed interviewers receive `404`.
+- **Rejected:** Allowing recruiters to post feedback, blocking feedback on terminal stages, or letting removed interviewers continue commenting.
+- **Why:** Keeps recruiter notes (`applications.notes`) distinct from formal interviewer evaluations, lets panelists record post-decision notes, and stops feedback from users who are no longer on the panel.
+- **Cost I accepted:** A recruiter cannot submit proxy feedback on behalf of an interviewer.
+
+## 14. Full timeline visibility with 404-not-403 scoping
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** Recruiters and currently assigned interviewers see the complete timeline (all stage moves, panel changes, and co-panelists' feedback). Unassigned interviewers receive `404 Application not found` on `/timeline` and `/feedback`.
+- **Rejected:** Hiding co-panelists' feedback or returning `403 Forbidden` for out-of-scope IDs.
+- **Why:** Returning `404` avoids leaking whether an application ID exists, and full timeline visibility gives every panelist context from earlier interview rounds.
+- **Cost I accepted:** Interviewers see co-panelist feedback before submitting their own.
+
+## 15. Every timeline event updates `applications.updated_at`
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** Inside the same transaction that writes `INTERVIEWER_ASSIGNED`, `INTERVIEWER_REMOVED`, or `FEEDBACK`, set `applications.updated_at` to the event's `createdAt`.
+- **Rejected:** Leaving `updated_at` untouched on child-table inserts.
+- **Why:** `GET /api/applications?sort=updated` is driven by `applications.updated_at`; bumping it keeps sorting aligned with actual pipeline activity.
+- **Cost I accepted:** An extra `UPDATE applications` statement per panel/feedback write.
+
+## 16. Panel removal deletes the join row without deleting history
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** `DELETE /api/applications/:id/interviewers/:userId` deletes the row in `application_interviewers` and appends an `INTERVIEWER_REMOVED` event in `application_events`.
+- **Rejected:** Soft-deleting panel rows with a `removed_at` column.
+- **Why:** `application_interviewers` represents *current* panel membership (revoking access and feedback rights immediately), whereas `application_events` is the immutable audit log that preserves both the removal and any prior feedback forever.
+- **Cost I accepted:** Current panel state and historical panel changes live in two tables rather than one.
+
+## 17. Interviewers default to `archived=include` on application lists
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** Default `archived` to `'include'` when `req.user.role === 'INTERVIEWER'` while keeping `'exclude'` for recruiters and honoring explicit `?archived=` query parameters.
+- **Rejected:** Hiding archived openings from interviewers by default.
+- **Why:** The assignment specifies that every interviewer sees a single list of *every* application they are assigned to across all openings.
+- **Cost I accepted:** Role-dependent query default in the list route.
+
+## 18. Server-built human-readable timeline summaries
+- **Status:** implemented, commit `cdf9650`
+- **Chose:** Compute `summary` in `src/domain/timeline.js` (`describeEvent`) when serializing events.
+- **Rejected:** Formatting event sentences in the frontend.
+- **Why:** Guarantees consistent copy across the UI, API responses, and tests with zero client-side duplication.
+- **Cost I accepted:** Slightly larger JSON payloads on `/timeline`.
+
 ---
 
 ## Smaller decisions
@@ -94,5 +143,3 @@
 
 - What "interviews scheduled this week" means. Current leaning: applications that entered `INTERVIEW` in the last 7 days, because the schema has no scheduling table.
 - Whether stalled alerts exclude archived openings and closed jobs.
-- What an interviewer sees on an assigned application: the full timeline, or only their own feedback.
-- Whether feedback is allowed on rejected or hired applications. Leaning towards allowing it.
