@@ -183,6 +183,76 @@
 - **Why:** Prevents Express from matching `"bulk"` or `"export.csv"` against parameterized `/:id` routes.
 - **Cost I accepted:** Two small dedicated route files (`routes/bulk.js`, `routes/exports.js`).
 
+## 27. Recruiter-only access and `no-store` caching on alerts and dashboard
+- **Status:** implemented, commit `ca8e4f1`
+- **Chose:** Restrict `GET /api/alerts`, `GET /api/alerts/count`, `POST /api/alerts/:applicationId/dismiss`, and `GET /api/dashboard` to `RECRUITER` (`403` for interviewers, `401` anonymous), cap `GET /api/alerts` at 200 items (`truncated: total > 200`), and send `Cache-Control: no-store` on all GET responses.
+- **Rejected:** Exposing stalled alerts to interviewers or allowing browser caching of live badge counts.
+- **Why:** Recruiters own pipeline velocity and bottleneck resolution, and stale cached badge counts would confuse users right after dismissing an alert or advancing a candidate.
+- **Cost I accepted:** Every navigation poll hits the database directly.
+
+## 28. Stalled definition: strictly more than 10 days in active stages, excluding archived openings
+- **Status:** implemented, commit `ca8e4f1`
+- **Chose:** Define stalled as `stage IN ('APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER')`, `stageEnteredAt < now - 10 days` (strict inequality), and `jobOpening.archivedAt IS NULL` (including `CLOSED` openings).
+- **Rejected:** Inclusive `<=` threshold or excluding closed openings.
+- **Why:** Matches the assignment wording ("more than ten days") and keeps unclosed candidates on closed roles visible until resolved or archived.
+- **Cost I accepted:** Candidates at exactly 10 days and 0 milliseconds wait one millisecond before alerting.
+
+## 29. Exact-timestamp dismissal matching in JavaScript instead of raw SQL
+- **Status:** implemented, commit `ca8e4f1`
+- **Chose:** Query stalled candidates (`id`, `stageEnteredAt`) and matching `alert_dismissals` (`applicationId`, `stageEnteredAt`), then filter exact millisecond matches in pure JavaScript (`visibleAlerts`).
+- **Rejected:** Writing raw SQL `WHERE NOT EXISTS` queries to compare parent and child timestamp columns.
+- **Why:** Prisma relation filters cannot compare a child column against a parent column, and keeping the filter in a pure domain function avoids raw SQL and makes boundary behavior trivial to unit-test.
+- **Cost I accepted:** Fetching candidate IDs and dismissal timestamps into Node memory before slicing; at 100x scale this moves into a SQL `NOT EXISTS` query.
+
+## 30. Idempotent alert dismissals stored only in `alert_dismissals`, not the timeline
+- **Status:** implemented, commit `ca8e4f1`
+- **Chose:** Verify the application is currently stalled (`404 NOT_FOUND` if missing, `409 NOT_STALLED` otherwise), then run `createMany({ skipDuplicates: true })` keyed on `(applicationId, stageEnteredAt)`, returning `alreadyDismissed: count === 0` without appending an `application_events` row.
+- **Rejected:** Throwing `409` on duplicate dismiss clicks or adding an `ALERT_DISMISSED` event to the candidate timeline.
+- **Why:** Double-clicks or concurrent tabs should succeed harmlessly, and alert dismissals are recruiter UI state rather than candidate hiring history.
+- **Cost I accepted:** A narrow race where an application advances between the stalled check and `createMany` inserts a harmless non-matching dismissal row.
+
+## 31. Dashboard excludes archived openings everywhere and includes closed openings
+- **Status:** implemented, commit `ce755d0`
+- **Chose:** Filter every dashboard metric and breakdown to `jobOpening.archivedAt IS NULL`, counting `status = 'OPEN'` for `openPositions` and active-stage rows for `activeApplications`.
+- **Rejected:** Including archived openings in historical charts.
+- **Why:** Archiving is how recruiters retire old roles from active reporting without deleting audit history.
+- **Cost I accepted:** Historical weekly volume shifts downward if an active opening is later archived.
+
+## 32. State-based `interviewsThisWeek` (UTC calendar week) and `hiresThisMonth` (UTC calendar month)
+- **Status:** implemented, commit `ce755d0`
+- **Reversed during review:** I first counted `interviewsThisWeek` from distinct `STAGE_CHANGED` events into `INTERVIEW` over a rolling 7-day window. During review I noticed that counted candidates who had since been rejected, ignored reinstatements into `INTERVIEW`, and didn't line up with the Monday-start UTC week used by the weekly chart.
+- **Chose:** Count `interviewsThisWeek` with a single `prisma.application.count` on non-archived applications whose current `stage` is `INTERVIEW` and `stageEnteredAt >= startOfUtcWeek(now)`, and `hiresThisMonth` on current `HIRED` applications with `stageEnteredAt >= startOfUtcMonth(now)`.
+- **Rejected:** Event-based rolling 7-day interview counts and event-based hire counts.
+- **Why:** The schema has no scheduling table, so `interviewsThisWeek` is a clean proxy for candidates currently being interviewed this week. Using current state hits the existing `(stage, stage_entered_at)` index, drops rejected candidates and rescinded hires immediately, and includes reinstatements (which reset `stageEnteredAt`).
+- **Cost I accepted:** A candidate who enters `INTERVIEW` on Monday and advances to `OFFER` on Wednesday stops counting in `interviewsThisWeek`, and the count resets every Monday at 00:00 UTC.
+
+## 33. Derive `byStage` from `byOpening` and bucket 13 Monday-start UTC weeks in JavaScript
+- **Status:** implemented, commit `ce755d0`
+- **Chose:** Compute `byStage` by summing `byOpening[].counts.byStage` in `sumStageCounts`, and query `createdAt >= firstWeekStart` once to bucket 13 Monday-start UTC weeks in `bucketByWeek`.
+- **Rejected:** Running a separate `groupBy` for `byStage` or using database-specific `date_trunc` SQL.
+- **Why:** Deriving `byStage` guarantees the opening breakdown and stage breakdown can never disagree, and JavaScript week bucketing keeps date logic database-agnostic and unit-testable.
+- **Cost I accepted:** Loading `createdAt` timestamps for the past 13 weeks into Node memory.
+
+## 34. Standardize all dashboard and stall windows on UTC
+- **Status:** implemented, commit `ce755d0`
+- **Chose:** Compute UTC calendar months, Monday-start UTC weeks, and UTC `YYYY-MM-DD` labels via injectable `now`.
+- **Rejected:** Server-local timezone math.
+- **Why:** Server-local timezones differ between Windows laptops and Linux cloud hosts, whereas UTC is deterministic everywhere.
+- **Cost I accepted:** Recruiters in non-UTC timezones (such as IST) see month and week boundaries roll over at 00:00 UTC rather than local midnight.
+
+## 35. Distinct sources endpoint (`GET /api/applications/sources`)
+- **Status:** implemented, commit `5a7af9a`
+- **Chose:** Expose `GET /api/applications/sources` (mounted before `GET /:id`) for both roles, returning `{ data: string[] }` of distinct non-empty `source` values sorted case-insensitively. Reuses `applicationScope(user)`, `archivedFilter`, and the same role-based `archived` defaults and `?archived=` parsing as `GET /api/applications`.
+- **Rejected:** Hardcoding source options in the frontend or scraping distinct values from paginated list responses.
+- **Why:** `source` is free text, so the UI needs a server-scoped dropdown list that matches the exact rows the caller can see without leaking sources from unassigned or archived applications.
+- **Cost I accepted:** One lightweight `SELECT DISTINCT source` query when the filter toolbar loads.
+
+## 36. Allow `prisma generate` without `DIRECT_URL` and align default port to 5000
+- **Status:** implemented, commit `bcb986d`
+- **Chose:** Add `"migrate": "prisma migrate deploy"` to `package.json`, read `process.env.DIRECT_URL ?? ""` in `prisma.config.ts` instead of strict `env("DIRECT_URL")`, and set `config.js` default `port` to `5000` (matching `.env.example`).
+- **Rejected:** Failing `postinstall` builds when `DIRECT_URL` is absent or keeping `4000` in code and `5000` in `.env.example`.
+- **Why:** `prisma generate` never connects to Postgres, so throwing on a missing `DIRECT_URL` would break Render builds unnecessarily while `npm run migrate` still uses `DIRECT_URL` at deploy time.
+- **Cost I accepted:** A missing `DIRECT_URL` fails when `migrate` actually connects rather than at config-load time.
 ---
 
 ## Smaller decisions
@@ -197,5 +267,6 @@
 
 ## Open decisions (to settle before the relevant code)
 
-- What "interviews scheduled this week" means. Current leaning: applications that entered `INTERVIEW` in the last 7 days, because the schema has no scheduling table.
-- Whether stalled alerts exclude archived openings and closed jobs.
+## Open decisions
+
+- Confirm whether `GET /api/exports/pipeline.csv` should continue excluding `HIRED` applications and archived openings (current behavior matches "every open application", Decision 24).
