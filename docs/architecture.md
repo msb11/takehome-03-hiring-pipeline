@@ -1,6 +1,6 @@
 # Architecture
 
-*Current scope: authentication, job openings, applications, pipeline transitions, interview panels, immutable timeline, and feedback. Items marked **(planned)** are designed and next in line.*
+*Current scope: authentication, job openings, applications, pipeline transitions, interview panels, immutable timeline, feedback, bulk stage actions, and CSV pipeline export. Items marked **(planned)** are designed and next in line.*
 
 ## 1. What the system is
 
@@ -37,13 +37,13 @@ domain/ + lib/ pure functions with zero DB or Express imports (pipeline rules,
 middleware/    JWT auth, role guards, rate limiting, request logging, error handling
 ```
 
-Requests pass through `app.js` in a fixed order: `trust proxy`, Helmet security headers, request logger, CORS, JSON body parser (`100kb` limit), route handlers, the 404 fallback, and the central error handler.
+Requests pass through `app.js` in a fixed order: `trust proxy`, Helmet security headers, request logger, CORS (`exposedHeaders: ['Content-Disposition']`), JSON body parser (`100kb` limit), route handlers, the 404 fallback, and the central error handler.
 
 Keeping business rules in pure functions inside `domain/` and `lib/` means they run in milliseconds under `node --test` without a database and can be reused across single-item and bulk endpoints without duplicating logic.
 
 ## 3. Two shared building blocks
 
-**Centralized transition engine** (`services/transitions.js` + `domain/pipeline.js`). Every stage change—advance, explicit move, reject, and reinstate—goes through `transitionApplication`. `planTransition` is a pure function that validates the move and returns a transition plan (or throws a `422` explaining what went wrong), and the service applies the update and writes the timeline event inside a single transaction. Upcoming bulk actions will call this exact same function per candidate.
+**Centralized transition engine** (`services/transitions.js` + `domain/pipeline.js`). Every stage change—advance, explicit move, reject, and reinstate—goes through `transitionWithPlan` (wrapped by `transitionApplication` for single-item routes). `planTransition` is a pure function that validates the move and returns a transition plan (or throws a `422` explaining what went wrong), and the service applies the update and writes the timeline event inside a single transaction. Both single-candidate endpoints and bulk actions call this exact same function.
 
 **Query-level RBAC scoping** (`lib/scope.js`). `applicationScope(user)` returns a Prisma `where` clause based on role: unrestricted (`{}`) for recruiters, restricted to assigned panels (`{ interviewers: { some: { userId: user.id } } }`) for interviewers, and fail-closed (`{ id: { in: [] } }`) for anything else. Every application query ANDs this clause into `where`. Out-of-scope records return **404 instead of 403** so callers cannot probe whether an application ID exists.
 
@@ -65,7 +65,8 @@ All errors follow one consistent structure: `{ "error": { "code", "message", "de
 | `POST /api/applications/:id/interviewers`, `DELETE /:id/interviewers/:userId` | recruiter | Add or remove an interviewer on an application's panel |
 | `POST /api/applications/:id/feedback` | assigned interviewer | Append feedback to the application timeline |
 | `GET /api/interviewers` | recruiter | List interviewers available for assignment (`includeInactive=false` default) |
-| `POST /api/applications/bulk/advance`, `/reject`, `GET /api/exports/pipeline.csv` | recruiter | Bulk stage actions with per-candidate outcomes; CSV export *(planned)* |
+| `POST /api/applications/bulk/advance`, `/reject` | recruiter | Bulk stage actions with per-candidate outcomes (`200` with `results[]`) |
+| `GET /api/exports/pipeline.csv` | recruiter | UTF-8 BOM RFC 4180 CSV snapshot of open applications in non-archived openings |
 | Alerts, dismissals, dashboard | recruiter | Stalled-candidate alerts and pipeline summary metrics *(planned)* |
 
 By design, there are **no** `PUT`, `PATCH`, or `DELETE` endpoints for timeline events or feedback.
@@ -95,7 +96,7 @@ sequenceDiagram
 2. **`authenticate`.** Verifies the `HS256` token and **reloads the user from PostgreSQL on every request**. The JWT only stores `sub` (user ID); `role` and `isActive` always come fresh from the database so deactivating an account revokes access immediately.
 3. **`requireRole('RECRUITER')`.** Rejects interviewers with `403 Forbidden`.
 4. **Thin route handler.** Forwards `req.params.id`, `{ type: 'ADVANCE' }`, and `req.user.id` to `transitionApplication`.
-5. **Transaction & pure rule check.** Inside `prisma.\$transaction`, the service fetches the application (`404` if missing) and passes it to `planTransition`. Illegal transitions (such as advancing a rejected or already-hired candidate) throw `422 INVALID_TRANSITION` with an actionable message.
+5. **Transaction & pure rule check.** Inside `prisma.$transaction`, the service fetches the application (`404` if missing) and passes it to `planTransition`. Illegal transitions (such as advancing a rejected or already-hired candidate) throw `422 INVALID_TRANSITION` with an actionable message.
 6. **Optimistic concurrency update.** The service executes `UPDATE applications SET ... WHERE id = ? AND stage = <read_stage>`. If another recruiter moved the candidate concurrently, zero rows match and the API returns `409 STAGE_CONFLICT` without needing a separate `version` column. The update also resets `stage_entered_at` and bumps `updated_at`.
 7. **Audit event & commit.** In the same transaction, a `STAGE_CHANGED` row is inserted into `application_events`. If any step fails, the entire transaction rolls back; otherwise it commits and returns `200 OK`.
 
@@ -105,6 +106,7 @@ sequenceDiagram
 
 - **Interviewer application list (`GET /api/applications`):** `authenticate` loads the interviewer, the route defaults `archived` to `include` (so interviewers see every application on their panel across both active and archived openings), and `listApplications` runs a single `where` clause combining `applicationScope(user)` with all search, filter, sort, and pagination parameters inside Postgres. Even if an interviewer passes another opening's ID, the `AND` scope prevents data leakage.
 - **Interviewer leaves feedback (`POST /api/applications/:id/feedback`):** `requireRole('INTERVIEWER')` blocks recruiters (`403`), `parseFeedback` trims and validates `text` (1–5000 chars), and a single transaction verifies active panel membership in `application_interviewers` (`404` if unassigned), inserts the `FEEDBACK` event, and bumps `applications.updated_at`.
+- **Recruiter bulk-rejects three applications (`POST /api/applications/bulk/reject`):** `authenticate` loads the active user (`1` round trip) and `requireRole('RECRUITER')` rejects interviewers (`403`). `parseBulkRequest` validates `{ ids, reason }`, deduplicates `ids` (1–100 items, recording `duplicatesIgnored`), and normalizes `reason`. One `findMany` prefetch (`1` round trip) resolves candidate names and current stages so nonexistent IDs short-circuit as `NOT_FOUND` without opening a transaction. Existing IDs run through `transitionWithPlan` at `BULK_CONCURRENCY = 3`, each in its own interactive transaction (`4` round trips per existing candidate: read row, conditional `UPDATE ... WHERE id = ? AND stage = ?`, insert `REJECTED` event, and read refreshed row). Refusals (`INVALID_TRANSITION`, `STAGE_CONFLICT`) and unexpected errors (`INTERNAL`) are isolated per item, returning `200 OK` with per-candidate outcomes in request order (**$2 + 4K$ round trips** for $K$ existing applications—14 round trips when all 3 exist).
 
 ## 6. How data integrity is split
 
@@ -126,7 +128,7 @@ Full schema details live in `docs/schema.md`. At a high level:
 - **Password hashing:** `bcryptjs` hashes all passwords. Login runs `bcrypt.compare` even when the email does not exist so response timing and error messages do not reveal valid accounts.
 - **JWT hardening:** Tokens are signed and verified strictly with `HS256` (`algorithms: ['HS256']`), expire after 8 hours, and refuse to boot if `JWT_SECRET` is missing or shorter than 32 characters.
 - **Rate limiting:** Login allows 20 *failed* attempts per 15 minutes per IP (`skipSuccessfulRequests: true`). Counter state lives in memory, which is sufficient for slowing brute-force attempts on a single free-tier instance.
-- **Transport & payload limits:** Helmet headers, explicit `CORS_ORIGIN` allowlist, `100kb` JSON body cap, and zero hardcoded credentials.
+- **Transport & payload limits:** Helmet headers, explicit `CORS_ORIGIN` allowlist (exposing `Content-Disposition` for file downloads), `100kb` JSON body cap, and zero hardcoded credentials.
 - **Input whitelisting:** Unknown JSON keys return `400 VALIDATION_ERROR`, and `PATCH /api/applications/:id` explicitly rejects stage or opening changes.
 
 ## 8. Deployment and configuration
@@ -139,8 +141,8 @@ Live API URL: *(add Render URL once deployed)*. Demo credentials are documented 
 
 ## 9. Testing strategy
 
-- **Unit tests** (`npm test`, 42 tests): Fast, zero-DB tests using Node's built-in `node:test` runner covering pipeline transitions, input parsers, RBAC query scoping, error helpers, timeline summary formatting, panel shaping, and a router-stack inspection test confirming no `PUT`, `PATCH`, or `DELETE` routes exist on timeline or feedback paths.
-- **End-to-end smoke scripts** (`backend/scripts/`): Run against the live API and cross-check results directly in PostgreSQL, covering RBAC enforcement, pagination/filter determinism, concurrency conflicts, reapplication rules, and direct SQL attempts to mutate `application_events` (verifying the database trigger blocks them).
+- **Unit tests** (`npm test`, 57 tests): Fast, zero-DB tests using Node's built-in `node:test` runner covering pipeline transitions, input parsers (including bulk request validation), RBAC query scoping, error helpers, timeline summary formatting, panel shaping, CSV escaping/formula-injection guards, bounded-concurrency worker execution, and a router-stack inspection test confirming no `PUT`, `PATCH`, or `DELETE` routes exist on timeline or feedback paths.
+- **End-to-end smoke scripts** (`backend/scripts/`): Run against the live API and cross-check results directly in PostgreSQL, covering RBAC enforcement, pagination/filter determinism, concurrency conflicts, bulk partial-success outcomes, CSV export formatting, reapplication rules, and direct SQL attempts to mutate `application_events` (verifying the database trigger blocks them).
 - **Accepted trade-off:** Because `application_events` is append-only, `--mutate` smoke runs create permanent `[smoke]` records (archived at the end of each run) and are executed once locally rather than in automated CI.
 
 ## 10. What I chose not to build
@@ -153,6 +155,7 @@ Live API URL: *(add Render URL once deployed)*. Demo credentials are documented 
 | Kanban drag-and-drop board | The spec asks for a searchable, paginated list and bulk action results, and single-step stage rules are clearer in a list/detail UI | Add a board view backed by the same list and transition endpoints |
 | Background workers & email alerts | Stalled alerts are computed on read with no async dependencies needed | Queue worker sending daily digest emails |
 | Redis cache & WebSockets | Dataset size makes live Postgres queries fast and always consistent | Short-TTL caching or summary rollups for dashboard aggregates |
+| Streaming CSV export | In-memory buffer is simple and fast at current row counts | Cursor-based streaming directly to the HTTP response |
 | Full-text / fuzzy search | Case-insensitive `contains` on name and email handles current volume cleanly | PostgreSQL `pg_trgm` GIN indexes |
 | Audit events for contact-info edits | Timeline tracks stage moves, panel changes, and feedback as specified | Add an `EDITED` event type capturing field diffs |
 | Least-privilege DB app user | Append-only triggers already block mutations from the API; a separate non-owner role is a natural production hardening step | Split migration owner role from restricted runtime app role |
@@ -160,4 +163,4 @@ Live API URL: *(add Render URL once deployed)*. Demo credentials are documented 
 
 ## 11. What breaks first at 100x
 
-In rough order (see `docs/schema.md` for index details): `ILIKE '%q%'` candidate search triggering sequential scans, `COUNT(*)` + `OFFSET` pagination slowing down on deep pages, live dashboard aggregations scanning growing history tables, `application_events` table growth, and free-tier connection/storage limits.
+In rough order (see `docs/schema.md` for index details): `ILIKE '%q%'` candidate search triggering sequential scans, `COUNT(*)` + `OFFSET` pagination slowing down on deep pages, live dashboard aggregations scanning growing history tables, `application_events` table growth, in-memory CSV export buffering all open applications before sending (replace with cursor-based streaming directly to the HTTP response), and free-tier connection/storage limits.
