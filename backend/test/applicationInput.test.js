@@ -65,3 +65,16 @@ test('list query: invalid values are 400, never silently ignored', () => {
     assert.throws(() => parseApplicationListQuery(q), (e) => e.status === 400, JSON.stringify(q));
   }
 });
+
+test('list query: supports role-based defaultArchived while honoring explicit query values', () => {
+  assert.equal(parseApplicationListQuery({}).archived, 'exclude');
+  assert.equal(parseApplicationListQuery({}, { defaultArchived: 'include' }).archived, 'include');
+  assert.equal(
+    parseApplicationListQuery({ archived: 'exclude' }, { defaultArchived: 'include' }).archived,
+    'exclude',
+  );
+  assert.throws(
+    () => parseApplicationListQuery({ archived: 'maybe' }, { defaultArchived: 'include' }),
+    (e) => e.status === 400,
+  );
+});

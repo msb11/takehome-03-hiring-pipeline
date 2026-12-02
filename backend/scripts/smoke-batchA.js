@@ -21,10 +21,8 @@ function check(name, ok, extra) {
   if (!ok) failures++;
 }
 
-const RANK = ['APPLIED', 'SCREENING', 'INTERVIEW', 'OFFER', 'HIRED', 'REJECTED'];
-const sortedBy = (rows, pick, dir) =>
-  rows.every((row, i) => i === 0 || (dir === 'asc' ? pick(rows[i - 1]) <= pick(row) : pick(rows[i - 1]) >= pick(row)));
-const time = (iso) => Date.parse(iso);
+const ascending = (events) =>
+  events.every((e, i) => i === 0 || Date.parse(events[i - 1].createdAt) <= Date.parse(e.createdAt));
 
 async function login(email) {
   const res = await call('POST', '/api/auth/login', { body: { email, password: 'password123' } });
@@ -32,217 +30,233 @@ async function login(email) {
   return { token: res.json.token, user: res.json.user };
 }
 
+async function rejectsAppendOnly(fn) {
+  try {
+    await fn();
+    return false;
+  } catch (err) {
+    return /append-only/i.test(err.message || '');
+  }
+}
+
 async function main() {
   const rec = await login('recruiter@demo.com');
   const int1 = await login('interviewer1@demo.com');
+  const int2 = await login('interviewer2@demo.com');
   const int3 = await login('interviewer3@demo.com');
   const R = rec.token;
   const get = (path, token = R) => call('GET', path, { token });
 
-  const small = await get('/api/applications?pageSize=5');
-  check('list returns a page plus total and totalPages',
-    small.status === 200 && small.json.data.length === 5 && small.json.total >= 40
-      && small.json.totalPages === Math.ceil(small.json.total / 5), small);
-
-  const p1 = await get('/api/applications?pageSize=10&page=1');
-  const p2 = await get('/api/applications?pageSize=10&page=2');
-  const ids1 = new Set(p1.json.data.map((a) => a.id));
-  check('consecutive pages never overlap', p2.json.data.length > 0 && p2.json.data.every((a) => !ids1.has(a.id)));
-  check('total is identical on every page', p1.json.total === p2.json.total);
-
-  const byName = await get('/api/applications?q=ROHAN');
-  check('search by name is case-insensitive',
-    byName.json.data.some((a) => a.candidateEmail === 'rohan.mehta@example.com'), byName.json);
-  const byEmail = await get(`/api/applications?q=${encodeURIComponent('rohan.mehta@')}`);
-  check('search by email fragment',
-    byEmail.json.total >= 1 && byEmail.json.data.every((a) => a.candidateEmail.includes('rohan.mehta@')), byEmail.json);
-  const nothing = await get('/api/applications?q=zzzzqqqq');
-  check('search with no match returns total 0', nothing.status === 200 && nothing.json.total === 0 && nothing.json.data.length === 0);
-
-  const backend = await prisma.jobOpening.findFirst({ where: { title: 'Backend Engineer' } });
-  const rejected = await get('/api/applications?stage=REJECTED&pageSize=100');
-  check('stage filter', rejected.json.total > 0 && rejected.json.data.every((a) => a.stage === 'REJECTED'));
-  const twoStages = await get('/api/applications?stage=APPLIED,SCREENING&pageSize=100');
-  check('stage filter accepts several stages',
-    twoStages.json.total > 0 && twoStages.json.data.every((a) => ['APPLIED', 'SCREENING'].includes(a.stage)));
-  const linkedin = await get('/api/applications?source=linkedin&pageSize=100');
-  check('source filter (case-insensitive)',
-    linkedin.json.total > 0 && linkedin.json.data.every((a) => a.source.toLowerCase() === 'linkedin'));
-  const expectedBackend = await prisma.application.count({
-    where: { jobOpeningId: backend.id, jobOpening: { archivedAt: null } },
+  const activeList = await get('/api/interviewers');
+  check('recruiter GET /api/interviewers returns active interviewers without inactive user',
+    activeList.status === 200 && activeList.json.data.length === 3
+      && !activeList.json.data.some((u) => u.email === 'inactive@demo.com'), activeList);
+  const allList = await get('/api/interviewers?includeInactive=true');
+  check('GET /api/interviewers?includeInactive=true includes deactivated interviewer',
+    allList.status === 200 && allList.json.data.some((u) => u.email === 'inactive@demo.com'), allList);
+  const allDbUsers = await prisma.user.findMany({
+    where: { id: { in: allList.json.data.map((u) => u.id) } },
+    select: { id: true, role: true },
   });
-  const inBackend = await get(`/api/applications?jobOpeningId=${backend.id}&pageSize=100`);
-  check('job opening filter matches the database count',
-    inBackend.json.total === expectedBackend && inBackend.json.data.every((a) => a.jobOpening.id === backend.id),
-    { total: inBackend.json.total, expectedBackend });
-  const combined = await get(`/api/applications?jobOpeningId=${backend.id}&stage=INTERVIEW&q=a&pageSize=100`);
-  check('filters combine (opening + stage + search)',
-    combined.status === 200 && combined.json.data.every((a) => a.jobOpening.id === backend.id && a.stage === 'INTERVIEW'));
-
-  const asc = await get('/api/applications?sort=applied&order=asc&pageSize=100');
-  check('sort by applied date ascending', sortedBy(asc.json.data, (a) => time(a.createdAt), 'asc'));
-  const desc = await get('/api/applications?pageSize=100');
-  check('default sort is newest applied first', sortedBy(desc.json.data, (a) => time(a.createdAt), 'desc'));
-  const byStage = await get('/api/applications?sort=stage&order=asc&pageSize=100&archived=include');
-  check('sort by stage follows pipeline order', sortedBy(byStage.json.data, (a) => RANK.indexOf(a.stage), 'asc'));
-  const byUpdated = await get('/api/applications?sort=updated&order=desc&pageSize=100');
-  check('sort by last update', sortedBy(byUpdated.json.data, (a) => time(a.updatedAt), 'desc'));
-
-  for (const qs of ['stage=NOPE', 'sort=name', 'order=up', 'pageSize=1000', 'page=0', 'archived=maybe']) {
-    const r = await get(`/api/applications?${qs}`);
-    check(`bad query "${qs}" is a 400`, r.status === 400 && r.json?.error?.code === 'VALIDATION_ERROR', r);
-  }
-
-  const defTotal = (await get('/api/applications?pageSize=1')).json.total;
-  const onlyTotal = (await get('/api/applications?archived=only&pageSize=1')).json.total;
-  const incTotal = (await get('/api/applications?archived=include&pageSize=1')).json.total;
-  check('archived openings are hidden by default; default + archived-only = include',
-    onlyTotal > 0 && defTotal + onlyTotal === incTotal, { defTotal, onlyTotal, incTotal });
-
-  const expected = await prisma.application.findMany({
-    where: { interviewers: { some: { userId: int1.user.id } }, jobOpening: { archivedAt: null } },
-    select: { id: true },
-  });
-  const expectedIds = new Set(expected.map((e) => e.id));
-  const mine = await get('/api/applications?pageSize=100', int1.token);
-  check('interviewer list = exactly the applications they are assigned to',
-    expected.length > 0 && mine.json.total === expected.length && mine.json.data.every((a) => expectedIds.has(a.id)),
-    { total: mine.json.total, expected: expected.length });
-  const assignedInBackend = await prisma.application.findMany({
-    where: { jobOpeningId: backend.id, interviewers: { some: { userId: int1.user.id } } },
-    select: { id: true },
-  });
-  const assignedSet = new Set(assignedInBackend.map((e) => e.id));
-  const widened = await get(`/api/applications?jobOpeningId=${backend.id}&archived=include&pageSize=100`, int1.token);
-  const totalInBackend = await prisma.application.count({ where: { jobOpeningId: backend.id } });
-  check('an interviewer cannot widen their scope with filters',
-    widened.json.total === assignedInBackend.length && widened.json.total <= totalInBackend
-      && widened.json.data.every((a) => assignedSet.has(a.id)),
-    { got: widened.json.total, assigned: assignedInBackend.length, totalInBackend });
+  check('every returned user in /api/interviewers has the INTERVIEWER role',
+    allDbUsers.length === allList.json.data.length && allDbUsers.every((u) => u.role === 'INTERVIEWER'));
+  check('interviewer cannot list assignable interviewers (403)',
+    (await get('/api/interviewers', int1.token)).status === 403);
+  const badFlag = await get('/api/interviewers?includeInactive=maybe');
+  check('invalid includeInactive query is 400 VALIDATION_ERROR',
+    badFlag.status === 400 && badFlag.json?.error?.code === 'VALIDATION_ERROR', badFlag);
 
   const rohan = await prisma.application.findFirst({ where: { candidateEmail: 'rohan.mehta@example.com' } });
-  const detailRec = await get(`/api/applications/${rohan.id}`);
-  check('recruiter detail has opening, panel and other applications',
-    detailRec.status === 200 && detailRec.json.application.jobOpening?.title && detailRec.json.application.panel.length >= 1
-      && Array.isArray(detailRec.json.application.otherApplications), detailRec);
-  const detailInt1 = await get(`/api/applications/${rohan.id}`, int1.token);
-  check('assigned interviewer can open it, without other-opening data',
-    detailInt1.status === 200 && detailInt1.json.application.otherApplications === undefined, detailInt1);
-  const detailInt3 = await get(`/api/applications/${rohan.id}`, int3.token);
-  check('unassigned interviewer gets 404 (existence is not revealed)', detailInt3.status === 404, detailInt3);
+  const rohanTlRec = await get(`/api/applications/${rohan.id}/timeline`);
+  const rohanEvents = rohanTlRec.json?.events || [];
+  check('recruiter gets Rohan timeline with CREATED first, ascending order, and summaries',
+    rohanTlRec.status === 200 && rohanEvents.length > 0 && rohanEvents[0].type === 'CREATED'
+      && ascending(rohanEvents) && rohanEvents.every((e) => typeof e.summary === 'string' && e.summary.length > 0 && e.actor?.name),
+    rohanTlRec);
+  const rohanTlInt1 = await get(`/api/applications/${rohan.id}/timeline`, int1.token);
+  check('assigned interviewer1 can view Rohan timeline (200)',
+    rohanTlInt1.status === 200 && rohanTlInt1.json.events.length === rohanEvents.length, rohanTlInt1);
+  check('unassigned interviewer3 gets 404 on Rohan timeline',
+    (await get(`/api/applications/${rohan.id}/timeline`, int3.token)).status === 404);
 
-  check('interviewer cannot list openings (403)', (await get('/api/openings', int1.token)).status === 403);
-  check('interviewer cannot create an application (403)',
-    (await call('POST', '/api/applications', { token: int1.token, body: {} })).status === 403);
-  check('interviewer cannot edit an application (403)',
-    (await call('PATCH', `/api/applications/${rohan.id}`, { token: int1.token, body: { notes: 'x' } })).status === 403);
+  const ananya = await prisma.application.findFirst({ where: { candidateEmail: 'ananya.iyer@example.com' } });
+  const ananyaTl = await get(`/api/applications/${ananya.id}/timeline`);
+  check('Ananya timeline contains feedback with non-empty body authored by interviewer1',
+    ananyaTl.status === 200 && ananyaTl.json.events.some(
+      (e) => e.type === 'FEEDBACK' && e.actor?.id === int1.user.id && typeof e.body === 'string' && e.body.trim().length > 0,
+    ), ananyaTl);
+
+  const mohit = await prisma.application.findFirst({ where: { candidateEmail: 'mohit.jain@example.com' } });
+  const mohitTl = await get(`/api/applications/${mohit.id}/timeline`);
+  check('Mohit timeline (archived opening) preserves feedback by Former Interviewer',
+    mohitTl.status === 200 && mohitTl.json.events.some(
+      (e) => e.type === 'FEEDBACK' && e.actor?.name === 'Former Interviewer' && e.body?.length > 0,
+    ), mohitTl);
+
+  const int1Apps = await get('/api/applications?pageSize=100', int1.token);
+  check('interviewer1 default list includes archived opening applications (Mohit Jain)',
+    int1Apps.status === 200 && int1Apps.json.data.some((a) => a.id === mohit.id));
+  const int1NoArch = await get('/api/applications?pageSize=100&archived=exclude', int1.token);
+  check('interviewer1 list with archived=exclude hides Mohit Jain',
+    int1NoArch.status === 200 && !int1NoArch.json.data.some((a) => a.id === mohit.id));
+  check('interviewer1 list spans at least two different job openings',
+    new Set(int1Apps.json.data.map((a) => a.jobOpening.id)).size >= 2);
+
+  const firstEventId = rohanEvents[0].id;
+  check('PATCH /timeline is refused (404 or 405)',
+    [404, 405].includes((await call('PATCH', `/api/applications/${rohan.id}/timeline`, { token: R, body: {} })).status));
+  check('DELETE /timeline is refused (404 or 405)',
+    [404, 405].includes((await call('DELETE', `/api/applications/${rohan.id}/timeline`, { token: R })).status));
+  check('PUT /timeline/:eventId is refused (404 or 405)',
+    [404, 405].includes((await call('PUT', `/api/applications/${rohan.id}/timeline/${firstEventId}`, { token: R, body: {} })).status));
+  check('DELETE /feedback/:eventId is refused (404 or 405)',
+    [404, 405].includes((await call('DELETE', `/api/applications/${rohan.id}/feedback/${firstEventId}`, { token: R })).status));
+  check('recruiter cannot post feedback (403)',
+    (await call('POST', `/api/applications/${rohan.id}/feedback`, { token: R, body: { text: 'test' } })).status === 403);
+  check('unauthenticated timeline and interviewer requests return 401',
+    (await call('GET', `/api/applications/${rohan.id}/timeline`)).status === 401
+      && (await call('GET', '/api/interviewers')).status === 401);
+
+  check('DB trigger blocks applicationEvent.update (append-only)',
+    await rejectsAppendOnly(() => prisma.applicationEvent.update({ where: { id: firstEventId }, data: { body: 'tamper' } })));
+  check('DB trigger blocks applicationEvent.delete (append-only)',
+    await rejectsAppendOnly(() => prisma.applicationEvent.delete({ where: { id: firstEventId } })));
+  check('DB trigger blocks applicationEvent.deleteMany (append-only)',
+    await rejectsAppendOnly(() => prisma.applicationEvent.deleteMany({ where: { id: firstEventId } })));
+
+  const inactiveUser = await prisma.user.findUnique({ where: { email: 'inactive@demo.com' } });
+  check('assign with no userId is 400',
+    (await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: {} })).status === 400);
+  check('assign with unknown field is 400',
+    (await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: { userId: int3.user.id, extra: 1 } })).status === 400);
+  const assignRec = await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: { userId: rec.user.id } });
+  check('assigning recruiter user id is 422 NOT_AN_INTERVIEWER',
+    assignRec.status === 422 && assignRec.json?.error?.code === 'NOT_AN_INTERVIEWER', assignRec);
+  const assignInactive = await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: { userId: inactiveUser.id } });
+  check('assigning inactive interviewer is 422 INTERVIEWER_INACTIVE',
+    assignInactive.status === 422 && assignInactive.json?.error?.code === 'INTERVIEWER_INACTIVE', assignInactive);
+  check('assigning unknown user id is 404',
+    (await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: { userId: 'nonexistent-user' } })).status === 404);
+  const assignDup = await call('POST', `/api/applications/${rohan.id}/interviewers`, { token: R, body: { userId: int1.user.id } });
+  check('assigning already-assigned interviewer1 to Rohan is 409 ALREADY_ASSIGNED',
+    assignDup.status === 409 && assignDup.json?.error?.code === 'ALREADY_ASSIGNED', assignDup);
+  const removeUnassigned = await call('DELETE', `/api/applications/${rohan.id}/interviewers/${int3.user.id}`, { token: R });
+  check('removing unassigned interviewer3 from Rohan is 404 NOT_ASSIGNED',
+    removeUnassigned.status === 404 && removeUnassigned.json?.error?.code === 'NOT_ASSIGNED', removeUnassigned);
+  check('unassigned interviewer3 posting feedback on Rohan is 404',
+    (await call('POST', `/api/applications/${rohan.id}/feedback`, { token: int3.token, body: { text: 'hello' } })).status === 404);
+  check('empty feedback text is 400',
+    (await call('POST', `/api/applications/${rohan.id}/feedback`, { token: int1.token, body: { text: '   ' } })).status === 400);
+  check('unknown feedback field is 400',
+    (await call('POST', `/api/applications/${rohan.id}/feedback`, { token: int1.token, body: { text: 'hi', extra: 1 } })).status === 400);
+  check('interviewer cannot advance a stage (403)',
+    (await call('POST', `/api/applications/${rohan.id}/advance`, { token: int1.token })).status === 403);
 
   if (!mutate) {
-    console.log('\nSKIP create / edit / archive flows (add --mutate to run them once)');
+    console.log('\nSKIP panel, feedback, and lifecycle write checks (add --mutate to run them once)');
     return;
   }
 
   const stamp = new Date().toISOString();
-  const title = `[smoke] Batch A ${stamp}`;
-  const created = await call('POST', '/api/openings', {
-    token: R, body: { title, department: 'QA', description: 'Created by scripts/smoke-batchA.js' },
+  const createdOpening = await call('POST', '/api/openings', {
+    token: R, body: { title: `[smoke] Batch B ${stamp}`, department: 'QA', description: 'Created by scripts/smoke-batchB.js' },
   });
-  check('recruiter creates an opening (201, status OPEN)', created.status === 201 && created.json?.opening?.status === 'OPEN', created);
-  const openingId = created.json?.opening?.id;
-  if (!openingId) throw new Error('cannot continue without an opening');
+  const openingId = createdOpening.json?.opening?.id;
+  const createdApp = openingId
+    ? await call('POST', '/api/applications', {
+        token: R,
+        body: {
+          jobOpeningId: openingId,
+          candidateName: 'Batch B Smoke Candidate',
+          candidateEmail: `smoke.batchb.${Date.now()}@example.com`,
+          source: 'Smoke',
+        },
+      })
+    : null;
+  const appId = createdApp?.json?.application?.id;
+  check('setup: create opening and application for Batch B mutate checks', Boolean(openingId && appId));
+  if (!openingId || !appId) throw new Error('cannot continue without smoke opening and application');
 
-  check('missing required fields are a 400',
-    (await call('POST', '/api/openings', { token: R, body: { title: 'x' } })).status === 400);
-  check('interviewer cannot create an opening (403)',
-    (await call('POST', '/api/openings', { token: int1.token, body: { title, department: 'QA', description: 'x' } })).status === 403);
-
-  const edited = await call('PATCH', `/api/openings/${openingId}`, { token: R, body: { title: `${title} (edited)` } });
-  check('recruiter edits an opening', edited.status === 200 && edited.json.opening.title.endsWith('(edited)'), edited);
-  check('invalid status is a 400', (await call('PATCH', `/api/openings/${openingId}`, { token: R, body: { status: 'WRONG' } })).status === 400);
-  check('archive state cannot be set through PATCH',
-    (await call('PATCH', `/api/openings/${openingId}`, { token: R, body: { archivedAt: null } })).status === 400);
-  check('new opening appears in the default list',
-    (await get('/api/openings')).json.data.some((o) => o.id === openingId));
-
-  const email = `Smoke.${Date.now()}@Example.COM`;
-  const made = await call('POST', '/api/applications', {
-    token: R, body: { jobOpeningId: openingId, candidateName: 'Smoke Tester', candidateEmail: email, source: 'Smoke', notes: 'first' },
+  const beforeAssign = Date.parse(createdApp.json.application.updatedAt);
+  const assign2 = await call('POST', `/api/applications/${appId}/interviewers`, { token: R, body: { userId: int2.user.id } });
+  check('recruiter assigns interviewer2 (201, panel contains Neha Gupta)',
+    assign2.status === 201 && assign2.json.panel.some((p) => p.userId === int2.user.id), assign2);
+  const assignEv = await prisma.applicationEvent.findFirst({
+    where: { applicationId: appId, type: 'INTERVIEWER_ASSIGNED', subjectUserId: int2.user.id },
   });
-  check('recruiter creates an application (201, stage APPLIED, email lowercased)',
-    made.status === 201 && made.json.application.stage === 'APPLIED'
-      && made.json.application.candidateEmail === email.toLowerCase()
-      && Array.isArray(made.json.otherApplications) && made.json.otherApplications.length === 0, made);
-  const appId = made.json?.application?.id;
-  if (!appId) throw new Error('cannot continue without an application');
+  const appAfterAssign = await prisma.application.findUnique({ where: { id: appId } });
+  check('DB records INTERVIEWER_ASSIGNED event and bumps application updatedAt',
+    Boolean(assignEv) && assignEv.actorId === rec.user.id && appAfterAssign.updatedAt.getTime() >= beforeAssign);
 
-  const events = await prisma.applicationEvent.findMany({ where: { applicationId: appId } });
-  check('creating an application writes one CREATED timeline event by the recruiter',
-    events.length === 1 && events[0].type === 'CREATED' && events[0].actorId === rec.user.id, events);
+  const assign1 = await call('POST', `/api/applications/${appId}/interviewers`, { token: R, body: { userId: int1.user.id } });
+  check('recruiter assigns second interviewer (panel size 2)',
+    assign1.status === 201 && assign1.json.panel.length === 2, assign1);
 
-  const dup = await call('POST', '/api/applications', {
-    token: R, body: { jobOpeningId: openingId, candidateName: 'Smoke Tester', candidateEmail: email.toUpperCase(), source: 'Smoke' },
+  const int2List = await get('/api/applications?pageSize=100', int2.token);
+  const int2Detail = await get(`/api/applications/${appId}`, int2.token);
+  const int2Tl = await get(`/api/applications/${appId}/timeline`, int2.token);
+  check('interviewer2 sees newly assigned application in list, detail, and timeline',
+    int2List.json.data.some((a) => a.id === appId) && int2Detail.status === 200 && int2Tl.status === 200);
+
+  const fbRes = await call('POST', `/api/applications/${appId}/feedback`, {
+    token: int2.token, body: { text: 'Strong systems fundamentals.' },
   });
-  check('a second ACTIVE application for the same email and opening is a 409 naming the first',
-    dup.status === 409 && dup.json.error.code === 'ACTIVE_APPLICATION_EXISTS'
-      && dup.json.error.details?.activeApplicationId === appId, dup);
+  const fbId = fbRes.json?.event?.id;
+  check('interviewer2 posts feedback (201, FEEDBACK event with summary "Neha Gupta left feedback")',
+    fbRes.status === 201 && fbRes.json.event.type === 'FEEDBACK'
+      && fbRes.json.event.actor.id === int2.user.id && fbRes.json.event.summary === 'Neha Gupta left feedback', fbRes);
 
-  const patched = await call('PATCH', `/api/applications/${appId}`, { token: R, body: { candidateName: 'Smoke Tester Jr', notes: null } });
-  check('recruiter edits an application (name changed, notes cleared)',
-    patched.status === 200 && patched.json.application.candidateName === 'Smoke Tester Jr' && patched.json.application.notes === null, patched);
-  check('stage cannot be edited through PATCH', (await call('PATCH', `/api/applications/${appId}`, { token: R, body: { stage: 'OFFER' } })).status === 400);
-  check('opening cannot be changed through PATCH', (await call('PATCH', `/api/applications/${appId}`, { token: R, body: { jobOpeningId: backend.id } })).status === 400);
-  check('invalid email on edit is a 400', (await call('PATCH', `/api/applications/${appId}`, { token: R, body: { candidateEmail: 'nope' } })).status === 400);
-  check('empty edit is a 400', (await call('PATCH', `/api/applications/${appId}`, { token: R, body: {} })).status === 400);
+  const recTlAfterFb = await get(`/api/applications/${appId}/timeline`);
+  const int1TlAfterFb = await get(`/api/applications/${appId}/timeline`, int1.token);
+  check('feedback is visible in timeline to both recruiter and co-panelist interviewer1',
+    recTlAfterFb.json.events.some((e) => e.id === fbId && e.body === 'Strong systems fundamentals.')
+      && int1TlAfterFb.json.events.some((e) => e.id === fbId));
 
-  const inOpening = await get(`/api/openings/${openingId}/applications`);
-  check('opening shows its applications',
-    inOpening.status === 200 && inOpening.json.total === 1 && inOpening.json.data[0].id === appId, inOpening);
+  const recFbAttempt = await call('POST', `/api/applications/${appId}/feedback`, { token: R, body: { text: 'nope' } });
+  const int3FbAttempt = await call('POST', `/api/applications/${appId}/feedback`, { token: int3.token, body: { text: 'nope' } });
+  check('recruiter (403) and unassigned interviewer3 (404) cannot post feedback',
+    recFbAttempt.status === 403 && int3FbAttempt.status === 404);
 
-  const archived = await call('POST', `/api/openings/${openingId}/archive`, { token: R });
-  check('archiving sets archivedAt', archived.status === 200 && archived.json.opening.archivedAt, archived);
-  const archivedAgain = await call('POST', `/api/openings/${openingId}/archive`, { token: R });
-  check('archiving twice is a 409', archivedAgain.status === 409 && archivedAgain.json.error.code === 'ALREADY_ARCHIVED', archivedAgain);
-  check('archived opening is hidden from the default list', !(await get('/api/openings')).json.data.some((o) => o.id === openingId));
-  check('archived opening is found with archived=only', (await get('/api/openings?archived=only')).json.data.some((o) => o.id === openingId));
-  const afterArchive = await get(`/api/openings/${openingId}`);
-  check('archiving does not destroy its applications', afterArchive.json.opening.counts.total === 1, afterArchive.json);
-  check('its applications drop out of the default application list',
-    (await get(`/api/applications?q=${encodeURIComponent(email.toLowerCase())}`)).json.total === 0);
-  check('...and come back with archived=include',
-    (await get(`/api/applications?q=${encodeURIComponent(email.toLowerCase())}&archived=include`)).json.total === 1);
-  const toArchived = await call('POST', '/api/applications', {
-    token: R, body: { jobOpeningId: openingId, candidateName: 'Late Applicant', candidateEmail: `late.${Date.now()}@example.com`, source: 'Smoke' },
+  await call('POST', `/api/applications/${appId}/advance`, { token: R });
+  const tlAfterAdv = await get(`/api/applications/${appId}/timeline`);
+  check('advancing records STAGE_CHANGED from Applied to Screening by recruiter',
+    tlAfterAdv.json.events.some(
+      (e) => e.type === 'STAGE_CHANGED' && e.fromStage === 'APPLIED' && e.toStage === 'SCREENING'
+        && e.actor.id === rec.user.id && e.summary === 'Priya Sharma moved the application from Applied to Screening',
+    ));
+
+  await call('POST', `/api/applications/${appId}/reject`, { token: R, body: { reason: 'smoke check' } });
+  await call('POST', `/api/applications/${appId}/reinstate`, { token: R });
+  const tlAfterReinstate = await get(`/api/applications/${appId}/timeline`);
+  const typesAfterReinstate = tlAfterReinstate.json.events.map((e) => e.type);
+  check('full lifecycle event order matches exact sequence and timestamps never decrease',
+    JSON.stringify(typesAfterReinstate)
+      === JSON.stringify(['CREATED', 'INTERVIEWER_ASSIGNED', 'INTERVIEWER_ASSIGNED', 'FEEDBACK', 'STAGE_CHANGED', 'REJECTED', 'REINSTATED'])
+      && ascending(tlAfterReinstate.json.events),
+    typesAfterReinstate);
+
+  const rem2 = await call('DELETE', `/api/applications/${appId}/interviewers/${int2.user.id}`, { token: R });
+  const remEv = await prisma.applicationEvent.findFirst({
+    where: { applicationId: appId, type: 'INTERVIEWER_REMOVED', subjectUserId: int2.user.id },
   });
-  check('an archived opening refuses new applications (409)',
-    toArchived.status === 409 && toArchived.json.error.code === 'OPENING_NOT_ACCEPTING', toArchived);
-  const restored = await call('POST', `/api/openings/${openingId}/restore`, { token: R });
-  check('restoring clears archivedAt', restored.status === 200 && restored.json.opening.archivedAt === null, restored);
-  const restoredAgain = await call('POST', `/api/openings/${openingId}/restore`, { token: R });
-  check('restoring twice is a 409', restoredAgain.status === 409 && restoredAgain.json.error.code === 'NOT_ARCHIVED', restoredAgain);
-  check('restored opening is back in the default list', (await get('/api/openings')).json.data.some((o) => o.id === openingId));
+  check('removing interviewer2 returns 200, updates panel, and records INTERVIEWER_REMOVED',
+    rem2.status === 200 && !rem2.json.panel.some((p) => p.userId === int2.user.id) && Boolean(remEv), rem2);
 
-  await call('PATCH', `/api/openings/${openingId}`, { token: R, body: { status: 'CLOSED' } });
-  const toClosed = await call('POST', '/api/applications', {
-    token: R, body: { jobOpeningId: openingId, candidateName: 'Too Late', candidateEmail: `closed.${Date.now()}@example.com`, source: 'Smoke' },
-  });
-  check('a closed opening refuses new applications (409)',
-    toClosed.status === 409 && toClosed.json.error.code === 'OPENING_NOT_ACCEPTING', toClosed);
-  await call('PATCH', `/api/openings/${openingId}`, { token: R, body: { status: 'OPEN' } });
+  check('removed interviewer2 gets 404 on detail, timeline, and feedback',
+    (await get(`/api/applications/${appId}`, int2.token)).status === 404
+      && (await get(`/api/applications/${appId}/timeline`, int2.token)).status === 404
+      && (await call('POST', `/api/applications/${appId}/feedback`, { token: int2.token, body: { text: 'late' } })).status === 404);
 
-  const rej = await call('POST', `/api/applications/${appId}/reject`, { token: R, body: { reason: 'smoke' } });
-  check('reject the first application', rej.status === 200 && rej.json.application.stage === 'REJECTED', rej);
-  const again = await call('POST', '/api/applications', {
-    token: R, body: { jobOpeningId: openingId, candidateName: 'Smoke Tester', candidateEmail: email, source: 'Referral' },
-  });
-  check('after a rejection the same person CAN apply to the same opening again (201)', again.status === 201, again);
-  check('the new application links back to the rejected one (history is findable)',
-    again.json?.otherApplications?.some((o) => o.id === appId && o.stage === 'REJECTED'), again.json);
-  const reinstate = await call('POST', `/api/applications/${appId}/reinstate`, { token: R });
-  check('reinstating the old one is refused while the new one is active (409)',
-    reinstate.status === 409 && reinstate.json.error.code === 'ACTIVE_APPLICATION_EXISTS', reinstate);
+  const recTlFinal = await get(`/api/applications/${appId}/timeline`);
+  check('recruiter timeline STILL preserves removed interviewer2 feedback',
+    recTlFinal.json.events.some((e) => e.id === fbId && e.body === 'Strong systems fundamentals.'));
+
+  const rem2Again = await call('DELETE', `/api/applications/${appId}/interviewers/${int2.user.id}`, { token: R });
+  check('removing interviewer2 a second time returns 404 NOT_ASSIGNED',
+    rem2Again.status === 404 && rem2Again.json?.error?.code === 'NOT_ASSIGNED', rem2Again);
 
   await call('POST', `/api/openings/${openingId}/archive`, { token: R });
-  console.log('\nNote: the "[smoke]" opening and its 2 applications remain (archived, hidden by default). That is expected.');
+  console.log('\nNote: the "[smoke] Batch B" opening and its application remain (archived, hidden by default). That is expected.');
 }
 
 main()

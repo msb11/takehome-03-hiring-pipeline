@@ -45,11 +45,11 @@ function parseUpdateApplication(body) {
   return data;
 }
 
-function parseApplicationListQuery(query) {
+function parseApplicationListQuery(query, { defaultArchived = 'exclude' } = {}) {
   const stages = queryList(query, 'stage').map((s) => enumValue(s.toUpperCase(), ALL_STAGES, 'stage'));
   const sort = (queryString(query, 'sort') || 'applied').toLowerCase();
   const order = (queryString(query, 'order') || 'desc').toLowerCase();
-  const archived = (queryString(query, 'archived') || 'exclude').toLowerCase();
+  const archived = (queryString(query, 'archived') || defaultArchived).toLowerCase();
   return {
     q: queryString(query, 'q', { max: 100 }),
     jobOpeningId: queryString(query, 'jobOpeningId', { max: 100 }),

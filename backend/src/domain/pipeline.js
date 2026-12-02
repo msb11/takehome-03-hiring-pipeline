@@ -59,7 +59,7 @@ function planTransition(app, request) {
       return {
         eventType: 'REINSTATED',
         fromStage: 'REJECTED',
-        toStage: rejectedFromStage, // the exact stage it was rejected from, never reset to Applied
+        toStage: rejectedFromStage,
         rejectedFromStage: null,
         body: null,
       };
@@ -101,4 +101,4 @@ function planMove(stage, rejectedFromStage, to, isAdvance) {
   return stageChange(stage, to);
 }
 
-module.exports = { PIPELINE, ALL_STAGES, ACTIVE_STAGES, nextStage, planTransition };
+module.exports = { PIPELINE, ALL_STAGES, ACTIVE_STAGES, nextStage, planTransition, stageLabel: label };

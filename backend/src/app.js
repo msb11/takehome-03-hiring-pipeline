@@ -9,6 +9,7 @@ const requestLogger = require('./middleware/requestLogger');
 const authRoutes = require('./routes/auth');
 const applicationRoutes = require('./routes/applications');
 const openingRoutes = require('./routes/openings');
+const interviewerRoutes = require('./routes/interviewers');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -25,6 +26,7 @@ app.get('/api/health', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/applications', authenticate, applicationRoutes);
 app.use('/api/openings', authenticate, openingRoutes);
+app.use('/api/interviewers', authenticate, interviewerRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

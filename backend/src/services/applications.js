@@ -2,6 +2,7 @@ const { Prisma } = require('@prisma/client');
 const prisma = require('../prisma');
 const { notFound, conflict } = require('../errors');
 const { applicationScope } = require('../lib/scope');
+const { shapePanel } = require('../domain/panel');
 const { SORTS } = require('./applicationInput');
 
 const LIST_SELECT = {
@@ -134,10 +135,7 @@ async function getApplicationDetail({ id, user }) {
   const { interviewers, ...rest } = found;
   const application = {
     ...rest,
-    panel: interviewers.map((row) => ({
-      userId: row.user.id, name: row.user.name, email: row.user.email,
-      isActive: row.user.isActive, assignedAt: row.assignedAt,
-    })),
+    panel: shapePanel(interviewers),
   };
 
   if (user.role === 'RECRUITER') {

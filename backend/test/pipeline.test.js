@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { planTransition } = require('../src/domain/pipeline');
+const { planTransition, stageLabel } = require('../src/domain/pipeline');
 const apply = (app, plan) => ({ ...app, stage: plan.toStage, rejectedFromStage: plan.rejectedFromStage });
 const app = (stage, rejectedFromStage = null) => ({ stage, rejectedFromStage });
 
@@ -70,4 +70,9 @@ test('a rejected application cannot advance; the message says to reinstate', () 
 test('cannot reject twice, and cannot reinstate something that is not rejected', () => {
   assert.throws(() => planTransition(app('REJECTED', 'APPLIED'), { type: 'REJECT' }), /already rejected/);
   assert.throws(() => planTransition(app('INTERVIEW'), { type: 'REINSTATE' }), /Only rejected/);
+});
+
+test('stageLabel formats pipeline stage names for display', () => {
+  assert.equal(stageLabel('SCREENING'), 'Screening');
+  assert.equal(stageLabel('APPLIED'), 'Applied');
 });
