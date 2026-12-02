@@ -2,7 +2,7 @@
 
 ## How I Used AI
 
-I used AI as a pair-programming and verification tool during backend development—primarily to scaffold unit and end-to-end test suites, draft input-parsing and service boilerplate, and cross-check security, transition, and concurrency invariants.
+I designed the schema, API contracts, permission model, and state-transition rules myself, and used AI selectively as a pair programmer—mainly to bounce edge cases off, scaffold unit and smoke test suites faster, and double-check security and concurrency boundaries. Every generated file was reviewed line by line, edited to match my conventions, and verified against `node --test` and Neon PostgreSQL.
 
 ---
 
@@ -77,3 +77,22 @@ I used AI as a pair-programming and verification tool during backend development
 - **What I did about it:**
   - Updated `fetchCsv` in `scripts/smoke-batchC.js` to read raw response bytes via `Buffer.from(await res.arrayBuffer())` and inspect `bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf` directly before decoding to UTF-8, confirming all 27 read-only and 38 `--mutate` smoke checks passed.
   - Audited all `test(...)` blocks across the 5 new unit test files (`3 + 2 + 3 + 3 + 4 = 15`) to confirm full coverage across all 57 passing unit tests.
+
+### 10. Stress-Testing Stalled-Alert Dismissal Boundaries and Dashboard UTC Math
+> "I want alert dismissals keyed on `(application_id, stage_entered_at)` so advancing or reinstating clears the dismissal automatically without deleting rows, and dashboard weekly charts bucketed into 13 Monday-start UTC weeks. Review this design for edge cases and scaffold the unit tests and a smoke script."
+
+- **What I used it for:** Sanity-checking millisecond boundary conditions (`stageEnteredAt < now - 10d`, exact-instant `Date` comparisons, year-boundary UTC Mondays) and scaffolding `test/alerts.test.js`, `test/dashboard.test.js`, and `scripts/smoke-batchD.js`.
+- **What I caught and adjusted:**
+  - Kept `src/domain/alerts.js` and `src/domain/dashboard.js` strictly free of `config.js` imports (passing `days` and `now` explicitly) so unit tests run without needing `JWT_SECRET` set in the environment.
+  - Reused `daysInStage` from `src/domain/pipelineexport.js` instead of duplicating day-flooring logic.
+  - Caught a stale expected line count in the verification snippet (`431` vs. the actual `555` lines in `scripts/smoke-batchD.js`) while auditing every saved file before running the smoke suite against Neon.
+
+### 11. Pre-Frontend Code Review: Metric Alignment, Scoped Sources, and Render Build Hardening
+> "During my pre-frontend review I caught three gaps: `interviewsThisWeek` uses a rolling 7-day event query that still counts rejected candidates, the UI has no endpoint for distinct `source` filter values, and `prisma.config.ts` calls `env('DIRECT_URL')` which can fail during `postinstall`. Help me refactor those cleanly without touching the schema."
+
+- **Decisions I made before coding:**
+  - Switched `interviewsThisWeek` to a single state-based `prisma.application.count` on current `INTERVIEW` rows entered on or after `startOfUtcWeek(now)` so it drops rejected candidates, counts reinstatements, uses the `(stage, stage_entered_at)` index, and aligns with the Monday-start UTC weekly chart.
+  - Specified that `GET /api/applications/sources` must reuse `applicationScope(user)`, `archivedFilter`, and the exact same role-based `archived` defaults (`exclude` for recruiters, `include` for interviewers, plus optional `?archived=`) so the frontend dropdown always matches the visible list.
+  - Standardized the default port to `5000` across `.env.example` and `src/config.js`, added `"migrate": "prisma migrate deploy"`, and changed `prisma.config.ts` to `process.env.DIRECT_URL ?? ""`.
+- **What went wrong during verification & how I resolved it:**
+  - Testing `npx prisma generate` with `DIRECT_URL` unset hit a Windows `EPERM` rename error on `query_engine-windows.dll.node` because `nodemon` in Terminal A held the DLL open, and PowerShell complained on `Remove-Item Env:DIRECT_URL` because assigning `""` already removed the env var. I stopped the dev server, verified `prisma generate` cleanly using `DOTENV_CONFIG_PATH=".env.nonexistent"`, restarted the API, and confirmed all 68 unit tests and all read-only smoke checks passed.
