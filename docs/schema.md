@@ -95,6 +95,7 @@ Index: `(application_id, created_at)` — a timeline reads in order with no sort
 
 ### `alert_dismissals`
 Only dismissals are stored. Stalled alerts themselves are computed on read, so there is no second copy that can go stale.
+`alert_dismissals` rows are never updated or deleted by the application. Each stalled period is uniquely identified by `(application_id, stage_entered_at)`: advancing or reinstating an application resets `applications.stage_entered_at`, so prior dismissals stop matching automatically while preserving audit history.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -202,6 +203,8 @@ In rough order:
 3. **Dashboard aggregates.** They run live on every load. Fix: short-lived caching, or a daily rollup table.
 4. **`application_events` growth.** It grows fastest, but timeline reads stay cheap through the `(application_id, created_at)` index. Next step: partition by month.
 5. **Free-tier limits.** Neon storage and connection caps bite before any query does.
+6. **Candidate name search:** `GET /api/applications?q=...` runs `ILIKE '%q%'` with no `pg_trgm` trigram index, causing sequential scans as `applications` grows.
+7. **In-memory weekly bucketing and alert counting:** `getDashboard` fetches 13 weeks of `createdAt` rows to bucket in JavaScript, and alert counts/lists filter stalled candidates against dismissals in JavaScript rather than using SQL `date_trunc('week', created_at)` and `NOT EXISTS`.
 
 ---
 
