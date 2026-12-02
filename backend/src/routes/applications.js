@@ -20,6 +20,13 @@ router.get('/', async (req, res) => {
   }));
 });
 
+router.get('/sources', async (req, res) => {
+  const defaultArchived = req.user.role === 'INTERVIEWER' ? 'include' : 'exclude';
+  const query = req.query && req.query.archived !== undefined ? { archived: req.query.archived } : {};
+  const { archived } = parseApplicationListQuery(query, { defaultArchived });
+  res.json(await applications.listSources({ user: req.user, archived }));
+});
+
 router.get('/:id', async (req, res) => {
   res.json(await applications.getApplicationDetail({ id: req.params.id, user: req.user }));
 });

@@ -3,6 +3,7 @@ const prisma = require('../prisma');
 const { notFound, conflict } = require('../errors');
 const { applicationScope } = require('../lib/scope');
 const { shapePanel } = require('../domain/panel');
+const { sortSources } = require('../domain/sources');
 const { SORTS } = require('./applicationInput');
 
 const LIST_SELECT = {
@@ -47,6 +48,21 @@ async function listApplications({ user, filters: f }) {
     prisma.application.count({ where }),
   ]);
   return { data, page: f.page, pageSize: f.pageSize, total, totalPages: Math.ceil(total / f.pageSize) };
+}
+
+async function listSources({ user, archived }) {
+  const rows = await prisma.application.findMany({
+    where: {
+      AND: [
+        applicationScope(user),
+        archivedFilter(archived),
+        { source: { not: '' } },
+      ],
+    },
+    distinct: ['source'],
+    select: { source: true },
+  });
+  return { data: sortSources(rows.map((r) => r.source)) };
 }
 
 function otherApplicationsFor(email, excludeId) {
@@ -144,4 +160,4 @@ async function getApplicationDetail({ id, user }) {
   return { application };
 }
 
-module.exports = { listApplications, createApplication, updateApplication, getApplicationDetail };
+module.exports = { listApplications, listSources, createApplication, updateApplication, getApplicationDetail };
