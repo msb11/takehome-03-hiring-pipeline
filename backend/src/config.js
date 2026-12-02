@@ -9,7 +9,7 @@ if (jwtSecret.length < 32 || /replace-with/i.test(jwtSecret)) {
 }
 
 module.exports = {
-  port: Number(process.env.PORT) || 4000,
+  port: Number(process.env.PORT) || 5000,
   jwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
   corsOrigins: (process.env.CORS_ORIGIN || 'http://localhost:5173')
