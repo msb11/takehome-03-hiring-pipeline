@@ -1,26 +1,26 @@
 # Architecture
 
-*Current scope: complete backend covering authentication, job openings, applications, pipeline transitions, interview panels, immutable timeline, feedback, bulk stage actions, CSV pipeline export, stalled-candidate alerts, scoped sources, and dashboard metrics. Frontend (React) is next.*
+*Current scope: complete full-stack system covering the React 18 SPA on Vercel, Express 5 REST API on Render, and Neon PostgreSQL.*
 
 ## 1. What the system is
 
-This is a hiring-pipeline backend. Recruiters create job openings, add candidates, move them through **Applied -> Screening -> Interview -> Offer -> Hired** (or reject and reinstate them), assign interview panels, track stalled candidates, and review pipeline metrics. Interviewers only see the applications they are assigned to and can leave feedback on them. Every action is recorded in a permanent timeline.
+This is a hiring-pipeline application. Recruiters create job openings, add candidates, move them through **Applied -> Screening -> Interview -> Offer -> Hired** (or reject and reinstate them), assign interview panels, track stalled candidates, export pipeline snapshots, and review pipeline metrics. Interviewers only see the applications they are assigned to and can leave feedback on them. Every action is recorded in a permanent timeline.
 
-The architecture follows one core rule: **enforce every invariant as close to the data as possible, and never trust the client.** PostgreSQL enforces data-level guarantees (valid enums, uniqueness, lowercase emails, and append-only history). Express enforces role permissions, scoping, and transition rules. The frontend acts strictly as a view layer.
+The architecture follows one core rule: **enforce every invariant as close to the data as possible, and never trust the client.** PostgreSQL enforces data-level guarantees (valid enums, uniqueness, lowercase emails, and append-only history). Express enforces role permissions, scoping, and transition rules. The React frontend acts strictly as a server-driven view layer.
 
 ## 2. The moving pieces
 
 ```mermaid
 flowchart LR
-  Browser["Browser: React app (planned, Vercel)"] -->|"HTTPS, Bearer JWT"| API["Express 5 API (Render)"]
+  Browser["Browser: React 18 SPA (Vercel)"] -->|"HTTPS, Bearer JWT"| API["Express 5 API (Render)"]
   API -->|"Prisma over pooled DATABASE_URL"| DB[("PostgreSQL (Neon)")]
   CLI["Prisma CLI, migrations, seed script"] -->|"direct DIRECT_URL"| DB
 ```
 
 | Piece | What it does | Where it runs |
 |---|---|---|
-| **Browser app** *(planned)* | Login, dashboard, alerts, openings, application list, and candidate detail/timeline views. Sends the Bearer JWT on each request and holds no business logic. | Vercel static hosting |
-| **Express 5 API** (`backend/`) | Authentication, RBAC checks, input validation, pipeline rules, alerts, dashboard aggregations, and all database access. | Render web service (Node 22) |
+| **Browser app** (`frontend/`) | React 18 + Vite 5 + Tailwind CSS 3.4 SPA for login, dashboard, stalled alerts, openings, URL-driven application lists, bulk actions, CSV export, and candidate detail/timeline views. Sends the Bearer JWT on each request and holds no business logic. | Vercel static hosting |
+| **Express 5 API** (`backend/`) | Authentication, RBAC checks, input validation, pipeline rules, alerts, CSV generation, dashboard aggregations, and all database access. | Render web service (Node 22) |
 | **PostgreSQL** | Primary data store and last line of defense: native enums, foreign keys, partial unique index, CHECK constraints, and append-only triggers. | Neon (us-east-2) |
 | **Prisma** | Runtime query builder and schema migration CLI. The running API connects through Neon's **pooled** URL (`DATABASE_URL`), while migrations and seeding use the **direct** URL (`DIRECT_URL`) so DDL locks do not collide with PgBouncer transaction pooling. | Inside the API process; CLI locally and during Render builds |
 | **Smoke scripts** (`backend/scripts/`) | End-to-end checks that hit the running HTTP API and verify state directly against PostgreSQL. | Local development machine |
@@ -29,7 +29,7 @@ Everything communicates over HTTPS and JSON—there is no background worker, mes
 
 ### Inside the API: four layers
 
-```
+```text
 routes/        thin HTTP layer: validate input, call a service, return JSON
 services/      database orchestration, queries, and Prisma transactions
 domain/ + lib/ pure functions with zero DB, config, or Express imports (pipeline rules,
@@ -40,6 +40,21 @@ middleware/    JWT auth, role guards, rate limiting, request logging, error hand
 Requests pass through `app.js` in a fixed order: `trust proxy`, Helmet security headers, request logger, CORS (`exposedHeaders: ['Content-Disposition']`), JSON body parser (`100kb` limit), route handlers, the 404 fallback, and the central error handler.
 
 Keeping business rules in pure functions inside `domain/` and `lib/` (with zero `config.js` or Prisma imports) means they run in milliseconds under `node --test` without a database or environment variables and are reused cleanly across single-item, bulk, alert, and dashboard endpoints.
+
+### Inside the frontend: four layers
+
+```text
+pages/         role-aware routes: Login, Dashboard, Applications, ApplicationDetail,
+               Openings, OpeningDetail, Alerts, NotFound
+components/    Layout, RequireRole, WakeBanner, Modal, BulkBar, BulkResultsModal,
+               WeeklyChart (inline SVG), Timeline, StageActions, PanelCard, FeedbackForm
+context/ +     AuthContext (startup /me rehydration), AlertCountContext (recruiter-only
+hooks/         badge polling), ToastContext, useAsync, useListFilters (URL sync)
+api/ + lib/    fetch wrapper (structured errors + single-shot 401), URL query serializer,
+               stage metadata, date/relative formatters, authenticated Blob CSV download
+```
+
+The frontend uses zero runtime UI, icon, chart, or state-management libraries. Every mutation refetches the authoritative detail, timeline, or list state from the API rather than merging partial write payloads.
 
 ## 3. Two shared building blocks
 
@@ -80,8 +95,8 @@ By design, there are **no** `PUT`, `PATCH`, or `DELETE` endpoints for timeline e
 
 ```mermaid
 sequenceDiagram
-  participant B as Browser
-  participant A as Express API
+  participant B as Browser (Vercel)
+  participant A as Express API (Render)
   participant D as Neon Postgres
   B->>A: POST /api/applications/ID/advance (Bearer JWT)
   A->>A: Helmet, logger, CORS, JSON parser
@@ -93,6 +108,7 @@ sequenceDiagram
   A->>D: INSERT INTO application_events
   A->>D: Read updated application, COMMIT
   A-->>B: 200 OK with updated application
+  B->>A: Refetch GET /applications/ID, /timeline, /alerts/count
 ```
 
 1. **Middleware.** Helmet sets security headers, the request logger records method, path, status, and latency (never bodies or tokens), CORS checks allowed origins, and `express.json` parses payloads up to 100 KB.
@@ -101,15 +117,15 @@ sequenceDiagram
 4. **Thin route handler.** Forwards `req.params.id`, `{ type: 'ADVANCE' }`, and `req.user.id` to `transitionApplication`.
 5. **Transaction & pure rule check.** Inside `prisma.\$transaction`, the service fetches the application (`404` if missing) and passes it to `planTransition`. Illegal transitions (such as advancing a rejected or already-hired candidate) throw `422 INVALID_TRANSITION` with an actionable message.
 6. **Optimistic concurrency update.** The service executes `UPDATE applications SET ... WHERE id = ? AND stage = <read_stage>`. If another recruiter moved the candidate concurrently, zero rows match and the API returns `409 STAGE_CONFLICT` without needing a separate `version` column. The update also resets `stage_entered_at` and bumps `updated_at`.
-7. **Audit event & commit.** In the same transaction, a `STAGE_CHANGED` row is inserted into `application_events`. If any step fails, the entire transaction rolls back; otherwise it commits and returns `200 OK`.
+7. **Audit event, commit & UI refetch.** In the same transaction, a `STAGE_CHANGED` row is inserted into `application_events`. Once committed (`200 OK`), `StageActions` displays the confirmation toast and triggers parallel refetches of `GET /api/applications/:id`, `GET /api/applications/:id/timeline`, and `GET /api/alerts/count`.
 
-**Latency note:** Because Neon runs in `us-east-2` and local development runs remotely, each database round trip takes ~280 ms locally. Once hosted on Render in the same US East region, those round trips drop to a few milliseconds.
+**Latency note:** Because Neon runs in `us-east-2` and local development runs remotely, each database round trip takes ~280 ms locally. In production on Render (same US East region), those round trips drop to a few milliseconds.
 
 ### Other key paths
 
 - **Interviewer application list (`GET /api/applications`) & sources (`GET /api/applications/sources`):** `authenticate` loads the user, the route defaults `archived` to `include` for interviewers and `exclude` for recruiters (while accepting explicit `?archived=exclude|include|only`), and the service ANDs `applicationScope(user)` into `where` inside Postgres. `/sources` is registered before `/:id` so Express never treats `"sources"` as an application ID, and returns distinct non-empty sources sorted case-insensitively.
 - **Interviewer leaves feedback (`POST /api/applications/:id/feedback`):** `requireRole('INTERVIEWER')` blocks recruiters (`403`), `parseFeedback` trims and validates `text` (1–5000 chars), and a single transaction verifies active panel membership in `application_interviewers` (`404` if unassigned), inserts the `FEEDBACK` event, and bumps `applications.updated_at`.
-- **Recruiter bulk-rejects three applications (`POST /api/applications/bulk/reject`):** `authenticate` loads the active user (`1` round trip) and `requireRole('RECRUITER')` rejects interviewers (`403`). `parseBulkRequest` validates `{ ids, reason }`, deduplicates `ids` (1–100 items, recording `duplicatesIgnored`), and normalizes `reason`. One `findMany` prefetch (`1` round trip) resolves candidate names and current stages so nonexistent IDs short-circuit as `NOT_FOUND` without opening a transaction. Existing IDs run through `transitionWithPlan` at `BULK_CONCURRENCY = 3`, each in its own interactive transaction (`4` round trips per existing candidate). Refusals (`INVALID_TRANSITION`, `STAGE_CONFLICT`) and unexpected errors (`INTERNAL`) are isolated per item, returning `200 OK` with per-candidate outcomes in request order (**$2 + 4K$ round trips** for $K$ existing applications—14 round trips when all 3 exist).
+- **Recruiter bulk-rejects three applications (`POST /api/applications/bulk/reject`):** `authenticate` loads the active user (`1` round trip) and `requireRole('RECRUITER')` rejects interviewers (`403`). `parseBulkRequest` validates `{ ids, reason }`, deduplicates `ids` (1–100 items, recording `duplicatesIgnored`), and normalizes `reason`. One `findMany` prefetch (`1` round trip) resolves candidate names and current stages so nonexistent IDs short-circuit as `NOT_FOUND` without opening a transaction. Existing IDs run through `transitionWithPlan` at `BULK_CONCURRENCY = 3`, each in its own interactive transaction (`4` round trips per existing candidate). Refusals (`INVALID_TRANSITION`, `STAGE_CONFLICT`) and unexpected errors (`INTERNAL`) are isolated per item, returning `200 OK` with per-candidate outcomes in request order (**2 + 4K round trips** for K existing applications—14 round trips when all 3 exist).
 - **Recruiter dismisses a stalled alert, the application advances, stalls again, and the alert returns (`POST /api/alerts/:applicationId/dismiss`):** `authenticate` loads the active user (`1` round trip) and `requireRole('RECRUITER')` blocks interviewers (`403`). `dismissAlert` queries `applications` (`1` round trip) using the stalled predicate (`stage IN (APPLIED, SCREENING, INTERVIEW, OFFER)`, `stageEnteredAt < now - 10d`, `jobOpening.archivedAt IS NULL`); on a miss, `1` fallback `findUnique` distinguishes `404 NOT_FOUND` from `409 NOT_STALLED`. On a match, `prisma.alertDismissal.createMany({ skipDuplicates: true })` (`1` round trip) inserts the exact `stageEnteredAt` millisecond timestamp read from `applications` (`2–3` service round trips). When the candidate later advances (or is rejected and reinstated), `transitionWithPlan` resets `applications.stageEnteredAt` to `now`, so the old dismissal stops matching automatically without cleanup or deletion—and if the candidate sits in the new stage for more than 10 days, `GET /api/alerts` surfaces the alert again.
 - **Round-trip budgets for alerts and dashboard:** Excluding `authenticate` (`1` round trip), `GET /api/alerts/count` takes `2` round trips (stalled candidates + matching dismissals, skipping the second when empty), `GET /api/alerts` takes `3` round trips (adds one hydration query for up to 200 items ordered by `stageEnteredAt` ascending), `POST /api/alerts/:applicationId/dismiss` takes `2` to `3` round trips, and `GET /api/dashboard` runs `4` concurrent tasks (`listOpenings`, `interviewsThisWeek` count, `hiresThisMonth` count, and 13-week `createdAt` fetch) across `2` sequential database waves. All four GET endpoints send `Cache-Control: no-store`.
 
@@ -132,24 +148,33 @@ Full schema details live in `docs/schema.md`. At a high level:
 
 - **Password hashing:** `bcryptjs` hashes all passwords. Login runs `bcrypt.compare` even when the email does not exist so response timing and error messages do not reveal valid accounts.
 - **JWT hardening:** Tokens are signed and verified strictly with `HS256` (`algorithms: ['HS256']`), expire after 8 hours, and refuse to boot if `JWT_SECRET` is missing or shorter than 32 characters.
+- **Client token handling & route guards:** The SPA stores the JWT in `localStorage` (`hp_token`), rehydrates fresh `{ user }` state via `GET /api/auth/me` on startup (retaining the token with a Retry screen on transient network/5xx cold-start failures and clearing once on `401`), blocks unauthorized route subtrees in `RequireRole` before rendering, and never injects raw HTML (`dangerouslySetInnerHTML`).
 - **Rate limiting:** Login allows 20 *failed* attempts per 15 minutes per IP (`skipSuccessfulRequests: true`). Counter state lives in memory, which is sufficient for slowing brute-force attempts on a single free-tier instance.
 - **Transport & payload limits:** Helmet headers, explicit `CORS_ORIGIN` allowlist (exposing `Content-Disposition` for file downloads), `100kb` JSON body cap, and zero hardcoded credentials.
 - **Input whitelisting:** Unknown JSON keys return `400 VALIDATION_ERROR`, and `PATCH /api/applications/:id` explicitly rejects stage or opening changes.
 
 ## 8. Deployment and configuration
 
-The backend deploys as a Render web service backed by Neon PostgreSQL, with the React frontend planned for Vercel. Required environment variables: `DATABASE_URL` (pooled, with `connect_timeout=30`), `DIRECT_URL` (unpooled), `JWT_SECRET`, `CORS_ORIGIN`, and `NODE_VERSION` (`PORT` defaults to `5000` locally and is injected by Render).
+The Express backend deploys as a Render web service backed by Neon PostgreSQL, and the React SPA deploys on Vercel with `frontend/vercel.json` rewriting all client routes (`/(.*) -> /index.html`).
 
-`package.json` runs `prisma generate` on `postinstall` and defines `npm run migrate` (`prisma migrate deploy`) for production deployments. `prisma.config.ts` reads `process.env.DIRECT_URL ?? ""` instead of throwing via `env("DIRECT_URL")` so build steps that run `prisma generate` before database environment variables are attached still succeed.
+- **Backend environment variables (Render):** `DATABASE_URL` (pooled, with `connect_timeout=30`), `DIRECT_URL` (unpooled), `JWT_SECRET`, `CORS_ORIGIN` (`https://frontend-seven-cyan-74.vercel.app`), and `NODE_VERSION` (`PORT` defaults to `5000` locally and is injected by Render).
+- **Frontend environment variables (Vercel):** `VITE_API_URL` (`https://hiring-pipeline-api-rz1b.onrender.com`) and `VITE_SHOW_DEMO_LOGINS` (`true`).
 
-Because free-tier Render and Neon instances sleep after idle periods, cold starts can take 30–60 seconds. `connect_timeout=30` on the connection string and a `10s` `maxWait` on Prisma interactive transactions absorb the database wake-up delay, while `SIGTERM`/`SIGINT` handlers drain the Prisma connection pool cleanly on redeploys.
+`backend/package.json` runs `prisma generate` on `postinstall` and defines `npm run migrate` (`prisma migrate deploy`) for production deployments. `prisma.config.ts` reads `process.env.DIRECT_URL ?? ""` instead of throwing via `env("DIRECT_URL")` so build steps that run `prisma generate` before database environment variables are attached still succeed. On the frontend, `npm run build` runs `node scripts/check-import-case.mjs` ahead of `vite build` so filename casing mismatches are caught before Linux deploys.
 
-Live API URL: *(add Render URL once deployed)*. Demo credentials are documented in `SUBMISSION.md`.
+Because free-tier Render and Neon instances sleep after idle periods, cold starts can take 30–60 seconds. On the backend, `connect_timeout=30` and a `10s` `maxWait` on Prisma interactive transactions absorb the database wake-up delay, while `SIGTERM`/`SIGINT` handlers drain the connection pool cleanly on redeploys. On the frontend, `WakeBanner` polls `GET /api/health` sequentially until the backend responds.
+
+- **Live Frontend (Vercel):** https://frontend-seven-cyan-74.vercel.app
+- **Live API (Render):** https://hiring-pipeline-api-rz1b.onrender.com
+- **Health Check:** https://hiring-pipeline-api-rz1b.onrender.com/api/health
+
+Demo credentials are documented in `SUBMISSION.md`.
 
 ## 9. Testing strategy
 
-- **Unit tests** (`npm test`, 68 tests): Fast, zero-DB tests using Node's built-in `node:test` runner covering pipeline transitions, input parsers (including bulk request validation), RBAC query scoping, error helpers, timeline summary formatting, panel shaping, CSV escaping/formula-injection guards, bounded-concurrency worker execution, stalled-alert cutoff and exact-timestamp dismissal matching, UTC week/month dashboard bucketing, case-insensitive source sorting, and router-stack checks confirming route order (`/sources` before `/:id`) and immutability (no `PUT`/`PATCH`/`DELETE` routes on timeline or feedback).
-- **End-to-end smoke scripts** (`backend/scripts/`): Run against the live API and cross-check results directly in PostgreSQL, covering RBAC enforcement, pagination/filter determinism, concurrency conflicts, bulk partial-success outcomes, CSV export formatting, stalled alert dismissal/reappearance lifecycles, dashboard consistency, scoped sources, reapplication rules, and direct SQL attempts to mutate `application_events` (verifying the database trigger blocks them).
+- **Backend unit tests** (`cd backend && npm test`, 68 tests): Fast, zero-DB tests using Node's built-in `node:test` runner covering pipeline transitions, input parsers (including bulk request validation), RBAC query scoping, error helpers, timeline summary formatting, panel shaping, CSV escaping/formula-injection guards, bounded-concurrency worker execution, stalled-alert cutoff and exact-timestamp dismissal matching, UTC week/month dashboard bucketing, case-insensitive source sorting, and router-stack checks confirming route order (`/sources` before `/:id`) and immutability (no `PUT`/`PATCH`/`DELETE` routes on timeline or feedback).
+- **Frontend unit & component tests** (`cd frontend && npm test`, 24 tests across 7 files): Fast Vitest + React Testing Library suites covering API error parsing and single-shot `401` handling (`client.test.js`), role-based route guards (`RequireRole.test.jsx`), stage/formatting helpers (`lib.test.js`), URL query serialization round-trips (`query.test.js`), accessible `Modal` focus trapping and `Escape` handling (`Modal.test.jsx`), immutable chronological `Timeline` rendering (`Timeline.test.jsx`), and mixed-outcome `BulkResultsModal` reporting (`BulkResultsModal.test.jsx`), paired with build-time import-case validation (`npm run check:imports`).
+- **End-to-end smoke scripts** (`backend/scripts/`): Run against the live API and cross-check results directly in PostgreSQL, covering RBAC enforcement, pagination/filter determinism, concurrency conflicts, bulk partial-success outcomes, byte-level UTF-8 BOM CSV export formatting, stalled alert dismissal/reappearance lifecycles, dashboard consistency, scoped sources, reapplication rules, and direct SQL attempts to mutate `application_events` (verifying the database trigger blocks them).
 - **Accepted trade-off:** Because `application_events` is append-only, `--mutate` smoke runs create permanent `[smoke]` records (archived at the end of each run) and are executed once locally rather than in automated CI.
 
 ## 10. What I chose not to build

@@ -1,98 +1,177 @@
-# AI Prompts
+# AI Prompts and Development Contributions
 
 ## How I Used AI
 
-I designed the schema, API contracts, permission model, and state-transition rules myself, and used AI selectively as a pair programmer—mainly to bounce edge cases off, scaffold unit and smoke test suites faster, and double-check security and concurrency boundaries. Every generated file was reviewed line by line, edited to match my conventions, and verified against `node --test` and Neon PostgreSQL.
+I used AI as a pair-programming and verification tool throughout Meridian's backend and frontend development, rather than as an autonomous code generator.
+
+I independently designed the database schema, API contracts, role-based access policies, application lifecycle rules, and core system invariants. I then used AI selectively to accelerate implementation, scaffold unit and smoke tests, explore edge cases, and review security, concurrency, and cross-layer consistency.
+
+AI-generated code was never accepted blindly. I reviewed and adapted the output against the existing architecture and project conventions, verified database behavior against the Prisma schema and PostgreSQL constraints, and executed the relevant test suites using `node --test`, Vitest, and Neon PostgreSQL.
+
+The following sections document where AI assisted, what I independently reviewed or refined, and how I verified the resulting implementation.
 
 ---
 
-### 1. Scaffolding Unit Tests for Input Parsers and RBAC Scoping
-> "Generate `node --test` unit suites for `validate.js`, `applicationInput.js`, `openingInput.js`, and `scope.js` covering invalid pagination bounds, disallowed PATCH fields, stage-filter parsing, and role-based query scoping. Output complete code blocks."
+### 1. Unit Testing for Input Validation and RBAC Scoping
 
-- **What I got back:** Four unit test files (30 assertions total) testing primitive validators, opening/application payload parsers, and Prisma `where` clause generation for `RECRUITER` vs. `INTERVIEWER` roles.
-- **What I corrected:** Audited each validator module (`src/lib/validate.js`, `src/lib/scope.js`) directly against the API contract rather than relying blindly on generated assertions, tightening error codes (`VALIDATION_ERROR` 400s) and verifying all 30 tests passed via `node --test`.
+> "Generate `node --test` unit suites for `validate.js`, `applicationInput.js`, `openingInput.js`, and `scope.js`, covering invalid pagination bounds, disallowed PATCH fields, stage-filter parsing, and role-based query scoping. Output complete code blocks."
 
-### 2. Implementing Search, Multi-Filter Pagination, and Interviewer Isolation
+- **AI assistance:** Generated four unit test files containing 30 assertions covering primitive validators, opening and application payload parsers, and Prisma `where` clause generation for `RECRUITER` and `INTERVIEWER` roles.
+- **My review and verification:**
+  - Audited `src/lib/validate.js` and `src/lib/scope.js` against the API contract instead of relying exclusively on AI-generated assertions.
+  - Refined error handling to ensure validation failures consistently returned `VALIDATION_ERROR` with HTTP `400`.
+  - Executed the complete test suite using `node --test` and verified all 30 assertions passed.
+
+### 2. Search, Multi-Filter Pagination, and Interviewer Isolation
+
 > "Implement the service and route layer (`openings.js`, `applications.js`, `routes/openings.js`) supporting combined text search, multi-stage filtering, pipeline-order sorting, and strict interviewer query scoping."
 
-- **What I got back:** Prisma query builders for `listApplications` and `listOpenings`, CRUD handlers, and route-level `requireRole('RECRUITER')` guards.
-- **What I corrected:**
-  - Added `{ id: 'asc' }` as a deterministic secondary sort tie-breaker so rows sharing timestamps do not duplicate or skip across pages.
-  - Confirmed `applicationScope(user)` is intersected via `AND` at the query layer so an interviewer passing `jobOpeningId` or `archived=include` cannot widen their visibility beyond assigned applications, and ensured out-of-scope detail lookups return `404` rather than `403` to avoid leaking record existence.
+- **AI assistance:** Generated Prisma query builders for `listApplications` and `listOpenings`, CRUD handlers, and route-level `requireRole('RECRUITER')` guards.
+- **My review and refinements:**
+  - Added `{ id: 'asc' }` as a deterministic secondary sort key to prevent pagination inconsistencies when multiple records share the same timestamp.
+  - Verified that `applicationScope(user)` was intersected through `AND` at the query layer, preventing interviewers from widening their visibility through parameters such as `jobOpeningId` or `archived=include`.
+  - Ensured out-of-scope detail lookups returned HTTP `404` instead of `403`, avoiding disclosure of whether inaccessible records existed.
 
-### 3. Building the End-to-End Smoke Suite for Search, Filtering, and Lifecycle Flows
-> "Write an end-to-end smoke script (`scripts/smoke-batchA.js`) against the seeded database that verifies pagination non-overlap, combined filters, pipeline-order sorting, query validation 400s, RBAC boundaries, and the post-rejection reapplication flow."
+### 3. End-to-End Testing for Search, Filtering, and Lifecycle Flows
 
-- **What I got back:** A 30-check read-only suite plus an opt-in `--mutate` lifecycle test covering opening archive/restore, duplicate active application conflicts (`409 ACTIVE_APPLICATION_EXISTS`), and reapplication after rejection.
-- **What I corrected:** Aligned the fallback server port across smoke scripts and `src/config.js`, and verified the reapplication assertions directly against the PostgreSQL partial unique index (`WHERE stage <> 'REJECTED'`).
+> "Write an end-to-end smoke script (`scripts/smoke-batchA.js`) against the seeded database to verify pagination non-overlap, combined filters, pipeline-order sorting, query validation 400s, RBAC boundaries, and the post-rejection reapplication flow."
 
-### 4. Auditing Security Boundaries and DB-to-API Invariants
-> "Trace a request end-to-end through `app.js`, auth/rate-limit middleware, services, and `transitions.js`, and check for gaps between our PostgreSQL constraints and Express error responses."
+- **AI assistance:** Generated a 30-check read-only smoke suite and an opt-in `--mutate` lifecycle test covering opening archive/restore, duplicate active application conflicts (`409 ACTIVE_APPLICATION_EXISTS`), and reapplication after rejection.
+- **My review and refinements:**
+  - Standardized the fallback server port across smoke scripts and `src/config.js`.
+  - Cross-checked the reapplication behavior against the PostgreSQL partial unique index using `WHERE stage <> 'REJECTED'`.
+  - Verified that rejected applications did not prevent subsequent applications from the same candidate for the same opening.
 
-- **What I got back:** A layer-by-layer trace covering `helmet`, JSON body error handling, JWT verification with live `isActive` database checks, and conditional `updateMany` concurrency control.
-- **What I corrected:** Cross-checked the trace against `prisma/schema.prisma` and the `db_constraints` SQL migration to ensure database-level triggers/CHECKs and API-level errors (`400` validation vs. `409` active-application/concurrency conflicts vs. `422` invalid stage transitions) matched cleanly, and expanded `scripts/smoke-step1.js` to explicitly test forged-secret JWTs, unsigned (`alg: "none"`) tokens, security headers, and malformed JSON payloads.
+### 4. Security Auditing and Database-to-API Invariants
 
-### 5. Implementing and Validating Application Stage Transitions
+> "Trace a request end-to-end through `app.js`, authentication and rate-limit middleware, services, and `transitions.js`. Identify gaps between PostgreSQL constraints and Express error responses."
+
+- **AI assistance:** Produced a layer-by-layer review covering `helmet`, JSON body error handling, JWT verification with live database `isActive` checks, and conditional `updateMany` concurrency control.
+- **My review and refinements:**
+  - Cross-checked the analysis against `prisma/schema.prisma` and the `db_constraints` SQL migration.
+  - Verified consistency between database-level triggers/`CHECK` constraints and API error responses: HTTP `400` for validation, `409` for active-application and concurrency conflicts, and `422` for invalid stage transitions.
+  - Expanded `scripts/smoke-step1.js` to test forged-secret JWTs, unsigned (`alg: "none"`) tokens, security headers, and malformed JSON payloads.
+
+### 5. Application Lifecycle and Concurrent Stage Transitions
+
 > "Review and implement the application transition logic in `src/domain/pipeline.js` and `src/services/transitions.js`. Support advancing, manually moving, rejecting, and reinstating applications while enforcing valid pipeline rules, preserving rejection history, preventing duplicate active applications, and handling concurrent updates safely."
 
-- **What I got back:** A separation between pure pipeline business rules and database operations: `src/domain/pipeline.js` validates requested transitions and returns a transition plan, while `src/services/transitions.js` executes the change inside a Prisma transaction and creates the corresponding application event.
-- **What I corrected:**
-  - Verified that applications move only one stage forward at a time, cannot move backward or skip stages, and cannot advance beyond `HIRED`.
-  - Confirmed that rejection stores the previous stage in `rejectedFromStage` and reinstatement checks for another active application belonging to the same candidate and job opening before restoring that exact stage.
-  - Verified the conditional `updateMany` (`WHERE id = ? AND stage = ?`) returning `409 STAGE_CONFLICT` on concurrent edits and translating Prisma `P2002` violations into `409 ACTIVE_APPLICATION_EXISTS`.
+- **AI assistance:** Helped establish a separation between pure business logic and database operations: `src/domain/pipeline.js` validates requested transitions and produces a transition plan, while `src/services/transitions.js` executes the operation inside a Prisma transaction and appends the corresponding application event.
+- **My review and refinements:**
+  - Verified that applications could advance only one stage at a time, could not move backward or skip stages, and could not advance beyond `HIRED`.
+  - Verified that rejection preserved the previous stage in `rejectedFromStage`.
+  - Confirmed that reinstatement checked for another active application belonging to the same candidate and job opening before restoring the exact previous stage.
+  - Reviewed the conditional `updateMany` operation (`WHERE id = ? AND stage = ?`) to ensure concurrent edits produced `409 STAGE_CONFLICT`.
+  - Verified that Prisma `P2002` uniqueness violations were translated into `409 ACTIVE_APPLICATION_EXISTS`.
 
-### 6. Implementing Interview Panels, Timeline Summaries, and Feedback
+### 6. Interview Panels, Timeline Serialization, and Feedback
+
 > "Implement interview panel management, timeline event serialization with human-readable summaries, and interviewer feedback submission (`domain/timeline.js`, `domain/panel.js`, `services/panel.js`, `services/timeline.js`, `routes/interviewers.js`)."
 
-- **What I got back:** Pure domain formatters (`describeEvent`, `serializeEvent`, `shapePanel`), strict input parsers (`panelInput.js`), transactional services for assigning/removing interviewers and appending feedback, and Express routes.
-- **What I corrected:**
-  - Updated `GET /api/applications` so `archived` defaults to `'include'` for `INTERVIEWER` users (while staying `'exclude'` for recruiters), ensuring interviewers see every application on their panel across both active and archived openings.
-  - Moved the `application_interviewers` membership check for `POST /api/applications/:id/feedback` inside the same `prisma.\$transaction` as the `FEEDBACK` event insert and `applications.updatedAt` update so a concurrent panel removal cannot race with feedback submission.
-  - Stripped inline comments from the modified files to keep the codebase consistent.
+- **AI assistance:** Generated pure domain formatters (`describeEvent`, `serializeEvent`, `shapePanel`), strict input parsers (`panelInput.js`), transactional services for interviewer assignment/removal and feedback submission, and Express routes.
+- **My review and refinements:**
+  - Updated `GET /api/applications` so `archived` defaults to `'include'` for `INTERVIEWER` users while remaining `'exclude'` for recruiters, allowing interviewers to see applications assigned to their panels across active and archived openings.
+  - Moved the `application_interviewers` membership check for `POST /api/applications/:id/feedback` inside the same `prisma.$transaction` as the `FEEDBACK` event insertion and `applications.updatedAt` update so a concurrent panel removal cannot race with feedback submission.
 
-### 7. Fixing File-Casing Mismatches for Linux Deployment & Verifying Timeline Immutability
+### 7. Cross-Platform Import Consistency and Timeline Immutability
+
 > "Generate unit tests (`timeline.test.js`, `panel.test.js`, `errors.test.js`, `immutability.test.js`) and an end-to-end smoke script (`scripts/smoke-batchB.js`) verifying append-only timeline enforcement at both the Express router and PostgreSQL trigger levels."
 
-- **What went wrong:**
-  1. `src/domain/timeLine.js` and `src/services/timeLine.js` were saved with an uppercase `L` while `src/routes/applications.js` imported `'../services/timeline'`. Windows NTFS ignored the casing difference, but VS Code's analyzer flagged a casing mismatch (`differs from already included file name ... only in casing`), which would have crashed on Render (Linux) with `MODULE_NOT_FOUND`.
-  2. When verifying file line counts after stripping comments, the check expected 268 lines for `scripts/smoke-batchB.js` instead of the actual 267 lines.
-- **What I did about it:**
-  - Performed a two-step rename through a temporary filename (`timeLine.js` -> `timeline.tmp.js` -> `timeline.js`), verified Git's index via `git ls-files "*timeline*"` so Windows Git did not retain cached uppercase paths, and reloaded VS Code's language server to clear the stale file root.
-  - Verified syntax with `node --check`, ran all 42 unit tests (`npm test`, including router-stack reflection confirming zero `PUT`/`PATCH`/`DELETE` routes on timeline or feedback paths), and executed all 47 read/write smoke checks (`--mutate`) verifying that PostgreSQL triggers reject direct `UPDATE`, `DELETE`, and `TRUNCATE` calls on `application_events`.
+- **AI assistance:** Generated tests for timeline event descriptions, panel shaping, domain error mapping, Express router-stack immutability checks, and a 47-check smoke suite.
+- **What I independently caught and refined:**
+  - Identified a filename casing discrepancy (`timeLine.js` versus `'../services/timeline'`) that Windows NTFS silently accepted but would fail on Linux production environments such as Render.
+  - Standardized filenames to lowercase across the filesystem and Git index using a two-step rename.
+  - Verified through router-stack inspection that timeline and feedback endpoints exposed no `PUT`, `PATCH`, or `DELETE` routes.
+  - Executed the `--mutate` smoke suite to verify that PostgreSQL triggers rejected direct `UPDATE`, `DELETE`, and `TRUNCATE` statements against `application_events`.
 
-### 8. Implementing Bulk Stage Transitions and Pipeline CSV Export
+### 8. Bulk Stage Operations and Secure Pipeline CSV Export
+
 > "Implement bulk advance (`POST /api/applications/bulk/advance`), bulk reject (`POST /api/applications/bulk/reject`), and CSV export (`GET /api/exports/pipeline.csv`) with bounded concurrency, per-candidate outcomes, RFC 4180 quoting, and formula-injection protection."
 
-- **What I got back:** Pure helpers (`src/lib/csv.js`, `src/lib/concurrency.js`, `src/domain/bulk.js`, `src/domain/pipelineexport.js`), `transitionWithPlan` refactored out of `src/services/transitions.js`, bulk/export services and routes, 15 new unit tests (57 total), and an end-to-end smoke script (`scripts/smoke-batchC.js`).
-- **What I corrected:**
-  - Verified that `/api/applications/bulk` is mounted before `/api/applications` in `src/app.js` so Express does not treat `"bulk"` as an `:id` parameter, and that `Content-Disposition` is listed in `exposedHeaders` for CORS downloads.
-  - Confirmed that `escapeCell` guards formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) only on string cells while leaving numeric `days_in_stage` and ISO timestamps unguarded.
+- **AI assistance:** Helped implement pure helpers (`src/lib/csv.js`, `src/lib/concurrency.js`, `src/domain/bulk.js`, and `src/domain/pipelineexport.js`), extract `transitionWithPlan` from `src/services/transitions.js`, build bulk and export services and routes, and generate 15 unit tests plus `scripts/smoke-batchC.js`.
+- **My review and refinements:**
+  - Verified that `/api/applications/bulk` was mounted before `/api/applications` in `src/app.js`, preventing Express from interpreting `"bulk"` as an `:id` parameter.
+  - Exposed `Content-Disposition` through CORS headers to support browser downloads.
+  - Audited `escapeCell` to ensure string values beginning with formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) were protected against spreadsheet formula injection.
+  - Confirmed numeric `days_in_stage` values and ISO timestamps retained their intended formatting.
 
-### 9. Fixing UTF-8 BOM Verification in `fetch()` During CSV Smoke Testing
+### 9. Byte-Level UTF-8 BOM Verification for CSV Export
+
 > "Write an end-to-end smoke script verifying the CSV export response headers, UTF-8 BOM prefix, CRLF line endings, and formula-injection quoting."
 
-- **What went wrong:**
-  1. The smoke test checked `csvRes.text.startsWith('\uFEFF')` after calling `await res.text()`. Under the WHATWG Fetch specification, `res.text()` automatically decodes UTF-8 and strips a leading BOM (`0xEF 0xBB 0xBF`), causing the BOM check to report `bom: false` even though Express sent the BOM bytes on the wire.
-  2. The initial verification summary expected 58 unit tests instead of the actual 57 (`42 + 15`).
-- **What I did about it:**
-  - Updated `fetchCsv` in `scripts/smoke-batchC.js` to read raw response bytes via `Buffer.from(await res.arrayBuffer())` and inspect `bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf` directly before decoding to UTF-8, confirming all 27 read-only and 38 `--mutate` smoke checks passed.
-  - Audited all `test(...)` blocks across the 5 new unit test files (`3 + 2 + 3 + 3 + 4 = 15`) to confirm full coverage across all 57 passing unit tests.
+- **AI assistance:** Generated a smoke suite covering `/api/exports/pipeline.csv` response headers, row filtering, and CSV escaping.
+- **What I independently caught and refined:**
+  - Identified that `await res.text()` in Fetch follows the WHATWG decoding behavior and strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`).
+  - Modified `fetchCsv` in `scripts/smoke-batchC.js` to inspect raw response bytes using `Buffer.from(await res.arrayBuffer())` before UTF-8 decoding, verifying the actual wire-level BOM bytes across all 38 `--mutate` checks.
 
-### 10. Stress-Testing Stalled-Alert Dismissal Boundaries and Dashboard UTC Math
+### 10. Stalled-Alert Dismissal and Dashboard UTC Boundary Testing
+
 > "I want alert dismissals keyed on `(application_id, stage_entered_at)` so advancing or reinstating clears the dismissal automatically without deleting rows, and dashboard weekly charts bucketed into 13 Monday-start UTC weeks. Review this design for edge cases and scaffold the unit tests and a smoke script."
 
-- **What I used it for:** Sanity-checking millisecond boundary conditions (`stageEnteredAt < now - 10d`, exact-instant `Date` comparisons, year-boundary UTC Mondays) and scaffolding `test/alerts.test.js`, `test/dashboard.test.js`, and `scripts/smoke-batchD.js`.
-- **What I caught and adjusted:**
-  - Kept `src/domain/alerts.js` and `src/domain/dashboard.js` strictly free of `config.js` imports (passing `days` and `now` explicitly) so unit tests run without needing `JWT_SECRET` set in the environment.
-  - Reused `daysInStage` from `src/domain/pipelineexport.js` instead of duplicating day-flooring logic.
-  - Caught a stale expected line count in the verification snippet (`431` vs. the actual `555` lines in `scripts/smoke-batchD.js`) while auditing every saved file before running the smoke suite against Neon.
+- **AI assistance:** Helped scaffold boundary tests for `stageEnteredAt < now - 10d`, exact-timestamp dismissal matching, year-boundary UTC Monday bucketing, and `scripts/smoke-batchD.js`.
+- **My review and refinements:**
+  - Kept `src/domain/alerts.js` and `src/domain/dashboard.js` independent of `config.js`, injecting `days` and `now` explicitly so unit tests could run without environment secrets.
+  - Reused `daysInStage` from `src/domain/pipelineexport.js` to maintain consistent stalled-duration calculations across alerts and CSV exports.
+  - Verified the dismissal key used the stage-entry timestamp, allowing a new stage entry to have a separate dismissal record without deleting historical rows.
 
-### 11. Pre-Frontend Code Review: Metric Alignment, Scoped Sources, and Render Build Hardening
+### 11. Pre-Frontend Review: Dashboard Metrics, Scoped Sources, and Build Hardening
+
 > "During my pre-frontend review I caught three gaps: `interviewsThisWeek` uses a rolling 7-day event query that still counts rejected candidates, the UI has no endpoint for distinct `source` filter values, and `prisma.config.ts` calls `env('DIRECT_URL')` which can fail during `postinstall`. Help me refactor those cleanly without touching the schema."
 
-- **Decisions I made before coding:**
-  - Switched `interviewsThisWeek` to a single state-based `prisma.application.count` on current `INTERVIEW` rows entered on or after `startOfUtcWeek(now)` so it drops rejected candidates, counts reinstatements, uses the `(stage, stage_entered_at)` index, and aligns with the Monday-start UTC weekly chart.
-  - Specified that `GET /api/applications/sources` must reuse `applicationScope(user)`, `archivedFilter`, and the exact same role-based `archived` defaults (`exclude` for recruiters, `include` for interviewers, plus optional `?archived=`) so the frontend dropdown always matches the visible list.
-  - Standardized the default port to `5000` across `.env.example` and `src/config.js`, added `"migrate": "prisma migrate deploy"`, and changed `prisma.config.ts` to `process.env.DIRECT_URL ?? ""`.
-- **What went wrong during verification & how I resolved it:**
-  - Testing `npx prisma generate` with `DIRECT_URL` unset hit a Windows `EPERM` rename error on `query_engine-windows.dll.node` because `nodemon` in Terminal A held the DLL open, and PowerShell complained on `Remove-Item Env:DIRECT_URL` because assigning `""` already removed the env var. I stopped the dev server, verified `prisma generate` cleanly using `DOTENV_CONFIG_PATH=".env.nonexistent"`, restarted the API, and confirmed all 68 unit tests and all read-only smoke checks passed.
+- **Decisions and refinements:**
+  - **Dashboard metric alignment:** Replaced the rolling seven-day event query for `interviewsThisWeek` with a state-based `prisma.application.count` on active `INTERVIEW` rows entered on or after `startOfUtcWeek(now)`. This excludes rejected candidates, includes reinstated applications, uses the `(stage, stage_entered_at)` index, and aligns with the Monday-start UTC weekly chart.
+  - **Scoped source suggestions:** Added `GET /api/applications/sources`, reusing `applicationScope(user)`, `archivedFilter`, and role-based `archived` defaults so the frontend source filter reflects the caller's actual visibility.
+  - **Production build hardening:** Standardized the default port to `5000` across `.env.example` and `src/config.js`, added `"migrate": "prisma migrate deploy"`, and changed `prisma.config.ts` to use `process.env.DIRECT_URL ?? ""` so `prisma generate` runs cleanly during Render builds without requiring `DIRECT_URL` at build time.
+
+### 12. Frontend Foundation, Authentication Rehydration, and Cold-Start Handling
+
+> "Build Phase 1 of the Meridian frontend using pinned React 18, Vite 5, Tailwind 3.4, React Router 6, and Vitest with zero runtime UI, icon, chart, or state libraries: `api/client.js`, `AuthContext`, `AlertCountContext`, `WakeBanner`, `RequireRole`, `Layout`, `Login`, and `scripts/check-import-case.mjs`."
+
+- **AI assistance:** Helped scaffold the frontend foundation, including the API client wrapper with structured error parsing and single-shot `401` handling, authentication context and role-gated routing, alert-count context and sequential `/api/health` wake-up banner, login and layout components, and Vitest suites (`client.test.js` and `RequireRole.test.jsx`).
+- **My review and refinements:**
+  - Preserved authentication tokens during transient network and `5xx` errors while `/api/auth/me` was rehydrating after startup.
+  - Implemented a Retry screen instead of logging users out during backend cold starts.
+  - Gated `AlertCountContext` polling so interviewer accounts never call recruiter-only endpoints.
+
+### 13. URL-Driven Applications, Server-Side Filtering, and Accessible Modals
+
+> "Implement Phase 2: URL query serialization (`lib/query.js`, `useListFilters`), debounced server search, `/api/applications/sources` datalist suggestions, accessible `Modal` focus-trapping, `ApplicationFormModal`, `ApplicationsTable`, and unit tests."
+
+- **AI assistance:** Helped implement URL-synchronized filter state, debounced server search, a server-paginated applications table, create/edit candidate modal functionality, and tests (`lib.test.js`, `query.test.js`, `Modal.test.jsx`).
+- **My review and refinements:**
+  - Stored `onClose` in a ref inside `Modal.jsx` and kept `[open]` as the sole `useEffect` dependency so parent re-renders during controlled input changes never steal focus back to the modal's close button.
+  - Guarded `/api/openings` fetches using `isRecruiter(user)` to prevent unnecessary recruiter-only requests from interviewer accounts.
+
+### 14. Application Details, Stage Actions, Panel Management, and Import Checks
+
+> "Implement Phase 3: `ApplicationDetail`, `StageActions` (one-step `Advance`, `Move to stage` surfacing `422 INVALID_TRANSITION` verbatim, `Reject` modal, `Reinstate`), `PanelCard`, `FeedbackForm`, immutable `Timeline`, and `Timeline.test.jsx`."
+
+- **AI assistance:** Helped scaffold the role-aware application detail page, stage transition controls, panel assignment card, interviewer feedback composer, immutable timeline display, and `Timeline.test.jsx`.
+- **My review and refinements:**
+  - Refetched `getApplication`, `getTimeline`, and `refreshAlertCount` after each mutation instead of merging potentially incomplete write responses into local state.
+  - Enforced exact PascalCase component filenames, including `Timeline.jsx`.
+  - Integrated `npm run check:imports` into the build verification process to catch import-casing issues before Vercel Linux builds.
+
+### 15. Bulk Frontend Operations, Authenticated CSV Export, and Job Openings
+
+> "Implement Phase 4: per-page selection (`BulkBar`, `BulkResultsModal`), authenticated Blob CSV export (`downloadPipelineCsv` + `saveBlob`), `Openings`, `OpeningDetail`, and `BulkResultsModal.test.jsx`."
+
+- **AI assistance:** Helped implement the sticky bulk selection bar, confirmation modal, mixed-outcome results modal, authenticated `Blob`-based CSV downloader, job opening management screens, and `BulkResultsModal.test.jsx`.
+- **My review and refinements:**
+  - Ensured bulk selection was cleared whenever the page, filters, or sort order changed, preventing stale selections from affecting subsequent operations.
+  - Extracted the dated filename from the `Content-Disposition` header during CSV downloads.
+  - Verified that `BulkResultsModal` displayed both summary totals and individual row-level status badges correctly.
+
+### 16. Recruiter Dashboard, 13-Week SVG Chart, and Stalled Alerts
+
+> "Implement Phase 5: `Dashboard` with four KPI cards, stage breakdown bars, a zero-dependency inline SVG 13-week chart (`WeeklyChart`) with integer Y-axis scaling and a screen-reader table, and `Alerts` with server `daysInStage` and `409 NOT_STALLED` handling."
+
+- **AI assistance:** Helped scaffold the recruiter overview dashboard, KPI cards, stage breakdown visualization, custom SVG 13-week chart, and stalled-alert queue with dismissal handling.
+- **My review and refinements:**
+  - Handled zero-count datasets in `computeNiceScale`, using `max: 4` and `ticks: [0, 1, 2, 3, 4]` to avoid division-by-zero behavior.
+  - Paired the SVG chart with a visually hidden (`sr-only`) HTML data table to make the chart's information accessible to screen readers.
+  - Synchronized alert dismissal actions with the sidebar alert badge count to keep the interface consistent.
+
+---
+
+AI accelerated implementation and testing across Meridian, while the architectural decisions, business rules, authorization boundaries, and acceptance criteria remained under my control. I used it to explore implementation approaches, generate test scaffolding, and identify potential edge cases, then reviewed the generated code against the existing system, refined behavior where necessary, and verified the final implementation through automated tests and database-level checks—treating AI output as a proposal requiring engineering review rather than a substitute for system ownership.
