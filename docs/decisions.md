@@ -37,7 +37,7 @@
 - **Cost I accepted:** Prisma cannot express partial unique indexes in `schema.prisma`, so the index lives in a hand-written SQL migration and removes the generated compound `findUnique` selector. No automatic dedupe exists across openings, and the API must translate partial-index constraint violations on active applications into a clear conflict response instead of a raw database error.
 
 ## 6. A searchable, paginated list instead of a Kanban board
-- **Status:** planned
+- **Status:** implemented (frontend Phase 2)
 - **Chose:** Spend the frontend time on a server-side list: text search, filters, sorting, pagination with total count, and bulk actions.
 - **Rejected:** A drag-and-drop pipeline board, which my first plan included.
 - **Why:** The brief requires the list and the bulk results dialog and never mentions a board. A board is a stretch feature, and drag-and-drop would also make the one-step-at-a-time rule awkward to present.
@@ -132,7 +132,7 @@
 - **Chose:** Run each candidate transition inside its own independent database transaction via `transitionWithPlan`.
 - **Rejected:** Wrapping the entire bulk array in a single transaction.
 - **Why:** The requirement demands partial success and per-candidate refusal reasons; a single transaction would roll back valid moves whenever one selected candidate is already rejected or hired.
-- **Cost I accepted:** More transaction round trips ($4$ per existing candidate) instead of one combined write.
+- **Cost I accepted:** More transaction round trips (4 per existing candidate) instead of one combined write.
 
 ## 20. Always return HTTP 200 with per-item outcomes on valid bulk requests
 - **Status:** implemented, commit `a2d08aa`
@@ -253,11 +253,103 @@
 - **Rejected:** Failing `postinstall` builds when `DIRECT_URL` is absent or keeping `4000` in code and `5000` in `.env.example`.
 - **Why:** `prisma generate` never connects to Postgres, so throwing on a missing `DIRECT_URL` would break Render builds unnecessarily while `npm run migrate` still uses `DIRECT_URL` at deploy time.
 - **Cost I accepted:** A missing `DIRECT_URL` fails when `migrate` actually connects rather than at config-load time.
+
+## 37. Pinned React 18 + Vite 5 + Tailwind 3.4 frontend with zero runtime helper libraries
+- **Status:** implemented, commit `d295008`
+- **Chose:** Plain JS/JSX with React 18, React Router 6, Tailwind CSS 3.4, and Vitest; zero UI, icon, chart, state, or data-fetching libraries.
+- **Rejected:** TypeScript, Axios, TanStack Query, Redux/Zustand, Lucide/MUI.
+- **Why:** Keeps the codebase small, transparent, and fast to audit and explain end-to-end in an interview while matching exact pinned versions.
+- **Cost I accepted:** Maintaining small local utilities (`api/client.js`, `components/Icon.jsx`, custom modal/chart) manually.
+
+## 38. LocalStorage JWT with startup `/api/auth/me` rehydration and non-401 boot retry
+- **Status:** implemented, commit `d295008`
+- **Chose:** Store the JWT in `localStorage` (`hp_token`), load fresh `{user}` via `GET /api/auth/me` on mount, preserve the token with a Retry screen on network/5xx boot failures, and clear/redirect once on non-login/non-health 401s.
+- **Rejected:** Cross-site cookies between Vercel and Render, or logging the user out when a cold-starting server fails `/api/auth/me`.
+- **Why:** Avoids third-party cookie restrictions across separate free-tier origins while preventing accidental logouts during Render wake-ups and honoring server-side account deactivation immediately.
+- **Cost I accepted:** `localStorage` tokens are exposed if XSS occurs; mitigated by never using `dangerouslySetInnerHTML`, 8-hour token TTL, and per-request server checks.
+
+## 39. Sequential `/api/health` wake-up polling without overlapping intervals
+- **Status:** implemented, commit `d295008`
+- **Chose:** Poll `GET /api/health` in a sequential `await` loop with a 3-second delay between failed calls, surfacing a wake-up notice after 2 seconds and a manual Retry button after 90 seconds.
+- **Rejected:** `setInterval` polling or automatic retries inside `apiFetch`.
+- **Why:** Free-tier Render cold starts can hang for tens of seconds; sequential polling prevents stacking dozens of concurrent requests while giving reviewers clear feedback without hiding real errors elsewhere.
+- **Cost I accepted:** Slight extra state logic in `WakeBanner.jsx` compared to a single one-shot ping.
+
+## 40. Role-gated route subtrees and recruiter-only alert count polling
+- **Status:** implemented, commit `d295008`
+- **Chose:** Block unauthorized routes inside `RequireRole` before rendering `<Outlet/>` and short-circuit `AlertCountContext` whenever `user.role !== 'RECRUITER'`.
+- **Rejected:** Rendering pages and letting backend 403 responses hide UI after the fact.
+- **Why:** Prevents interviewers from ever firing forbidden recruiter requests in the background while keeping the server as the authoritative security boundary.
+- **Cost I accepted:** Role rules are reflected in both route structure and nav definitions.
+
+## 41. URL query string as single source of truth for list state with zero client-side filtering
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Parse and serialize `q, jobOpeningId, stage, source, sort, order, archived, page, pageSize` in the URL via `useListFilters` (replacing history on filter changes and pushing history on page changes) and send every query directly to the server.
+- **Rejected:** Component-local filter state or fetching all applications to filter/sort in the browser.
+- **Why:** Keeps pagination totals accurate on the server, preserves filters across refreshes and browser Back clicks from candidate detail pages, and avoids leaking out-of-scope data.
+- **Cost I accepted:** Extra URL parsing/normalization logic in `src/lib/query.js`.
+
+## 42. Non-fatal `/api/applications/sources` suggestions with static fallback
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Fetch distinct sources via `GET /api/applications/sources` scoped to the active `archived` mode for filter suggestions, falling back silently to `SOURCE_SUGGESTIONS` on any error.
+- **Rejected:** Hardcoding filter options only or surfacing a blocking error banner if `/sources` fails.
+- **Why:** Keeps filter suggestions aligned with real database values (including custom sources) while staying resilient for any role or network hiccup.
+- **Cost I accepted:** One lightweight background GET request when the list mounts or the archived filter changes.
+
+## 43. Refetch detail and timeline after every thin write mutation
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Read only `application.stage` from transition responses for the confirmation toast and immediately refetch `GET /api/applications/:id`, `GET /api/applications/:id/timeline`, and `/api/alerts/count`.
+- **Rejected:** Merging partial `BaseApplication` write responses into detail state or performing optimistic UI updates.
+- **Why:** Write endpoints return `BaseApplication` without `jobOpening` or `panel`; refetching guarantees the detail screen, panel, and server-generated timeline summaries stay 100% consistent with Postgres.
+- **Cost I accepted:** One extra round-trip after each write action.
+
+## 44. Expose "Move to stage" alongside one-step "Advance" so server rule enforcement is visible
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Provide a primary one-step `Advance to <next>` button plus a `Move to stage` selector offering all other stages and rendering any 422 `INVALID_TRANSITION` refusal verbatim.
+- **Rejected:** Disabling or hiding non-adjacent stages in the dropdown.
+- **Why:** Allows reviewers to verify directly in the UI that the backend enforces single-step progression and surfaces clear domain explanations rather than relying on client-only UI locks.
+- **Cost I accepted:** Users can intentionally trigger a 422 refusal banner when selecting a skipped stage.
+
+## 45. Per-page bulk selection cleared on navigation, filter, or sort changes
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Keep bulk selection scoped to the current page (up to 100 IDs), clear selection whenever page, filters, or sort change, require a confirmation modal, and render every per-candidate outcome from the bulk response before refetching.
+- **Rejected:** Persisting hidden selections across pagination or hiding refused candidates inside a generic toast.
+- **Why:** Prevents accidental mutations on rows the recruiter can no longer see and makes partial batch outcomes (e.g., trying to advance an already-hired candidate) transparent.
+- **Cost I accepted:** Users act on one page at a time rather than across multiple pages simultaneously.
+
+## 46. Authenticated Blob fetch for CSV snapshot export
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Fetch `/api/exports/pipeline.csv` via `apiBlob` with the `Authorization: Bearer` header, parse the quoted `Content-Disposition` filename, trigger a temporary `<a download>` click, and immediately call `URL.revokeObjectURL`.
+- **Rejected:** Plain `<a href="/api/exports/pipeline.csv">` navigation or passing JWTs in query parameters.
+- **Why:** Keeps authentication inside the `Authorization` header without exposing tokens in URLs or server access logs while preserving the server's dated filename.
+- **Cost I accepted:** Requires holding the CSV response in a browser `Blob` briefly during download.
+
+## 47. Inline SVG 13-week chart with nice integer Y scale and screen-reader table
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Build `WeeklyChart.jsx` as a self-contained inline SVG bar chart with a 4-step integer Y-axis scale, UTC `weekStart` labels, hover/focus readout, and a visually hidden (`sr-only`) HTML data table.
+- **Rejected:** Adding Recharts, Chart.js, or D3.
+- **Why:** Keeps bundle size small, avoids third-party dependency overhead, and makes every week's numbers accessible to both keyboard users and screen readers.
+- **Cost I accepted:** Manual SVG coordinate math for bar spacing and Y-axis ticks.
+
+## 48. Server-authoritative stalled alerts with immediate list and badge refetch on dismissal
+- **Status:** implemented, commit `<hash>`
+- **Chose:** Render `thresholdDays` and `daysInStage` directly from `GET /api/alerts`, display the 200-item truncation notice when `truncated` is true, and refetch both `GET /api/alerts` and `GET /api/alerts/count` after dismissal or `409 NOT_STALLED`.
+- **Rejected:** Recomputing stall counts on the client or removing rows optimistically without updating the navigation badge.
+- **Why:** Keeps the Alerts screen, sidebar badge, and backend stall rules synchronized even if another recruiter advances a candidate concurrently.
+- **Cost I accepted:** Two lightweight GET refetches after each dismissal.
+
+## 49. Scope discipline: defer Kanban drag-and-drop, dark mode, and client-side caching
+- **Status:** implemented
+- **Chose:** Deliver all 10 required goals with a light Meridian design system, server-driven queries, and refetch-after-write consistency, while cutting Kanban boards, dark mode, password reset, user-management CRUD, and client-side cache libraries.
+- **Rejected:** Spending build time on stretch features not requested in the assignment brief.
+- **Why:** Keeps the frontend focused, accessible, well-tested, and straightforward to audit and explain end-to-end.
+- **Cost I accepted:** Recruiters advance candidates via buttons/selects rather than drag-and-drop cards, and each mutation triggers a fresh GET rather than reading a local cache.
+
 ---
 
 ## Smaller decisions
 
-- **`source` is free text, not an enum.** New channels appear without a migration. Cost: "Linkedin" and "LinkedIn" can split in reports; the UI should offer a dropdown of existing values.
+- **`source` is free text, not an enum.** New channels appear without a migration. Cost: "Linkedin" and "LinkedIn" can split in reports; the UI offers a datalist of existing values from `GET /api/applications/sources`.
 - **One `STALL_DAYS = 10` constant** shared by the seed and the alert query, so demo data cannot disagree with the real rule.
 - **IDs are CUIDs, not sequential integers.** Unguessable IDs are a second layer beside server-side permission checks, which are still the real protection.
 - **Alerts are computed on read and never stored.** A stored alert is a second copy that can go stale. Only dismissals are stored.
@@ -265,8 +357,6 @@
 
 ---
 
-## Open decisions (to settle before the relevant code)
-
 ## Open decisions
 
-- Confirm whether `GET /api/exports/pipeline.csv` should continue excluding `HIRED` applications and archived openings (current behavior matches "every open application", Decision 24).
+- None open. All database, API, and frontend decisions are settled and implemented.
