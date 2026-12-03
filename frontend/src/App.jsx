@@ -5,8 +5,10 @@ import WakeBanner from './components/WakeBanner.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ToastProvider } from './context/ToastContext.jsx';
 import { homePathFor } from './lib/roles.js';
+import Alerts from './pages/Alerts.jsx';
 import ApplicationDetail from './pages/ApplicationDetail.jsx';
 import Applications from './pages/Applications.jsx';
+import Dashboard from './pages/Dashboard.jsx';
 import Login from './pages/Login.jsx';
 import NotFound from './pages/NotFound.jsx';
 import OpeningDetail from './pages/OpeningDetail.jsx';
@@ -15,17 +17,6 @@ import Openings from './pages/Openings.jsx';
 function HomeRedirect() {
   const { user } = useAuth();
   return <Navigate to={homePathFor(user?.role)} replace />;
-}
-
-function ComingSoon({ title }) {
-  return (
-    <div className="rounded-xl border border-slate-200/80 bg-white p-6 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-      <h1 className="text-xl font-semibold text-slate-900">{title}</h1>
-      <p className="mt-2 text-sm text-slate-600">
-        This screen will be implemented in an upcoming phase.
-      </p>
-    </div>
-  );
 }
 
 export default function App() {
@@ -44,10 +35,10 @@ export default function App() {
                 <Route path="/applications/:id" element={<ApplicationDetail />} />
 
                 <Route element={<RequireRole roles={['RECRUITER']} />}>
-                  <Route path="/dashboard" element={<ComingSoon title="Dashboard" />} />
+                  <Route path="/dashboard" element={<Dashboard />} />
                   <Route path="/openings" element={<Openings />} />
                   <Route path="/openings/:id" element={<OpeningDetail />} />
-                  <Route path="/alerts" element={<ComingSoon title="Stalled alerts" />} />
+                  <Route path="/alerts" element={<Alerts />} />
                 </Route>
               </Route>
             </Route>
