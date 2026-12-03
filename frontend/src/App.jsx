@@ -5,6 +5,7 @@ import WakeBanner from './components/WakeBanner.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ToastProvider } from './context/ToastContext.jsx';
 import { homePathFor } from './lib/roles.js';
+import Applications from './pages/Applications.jsx';
 import Login from './pages/Login.jsx';
 import NotFound from './pages/NotFound.jsx';
 
@@ -36,7 +37,7 @@ export default function App() {
             <Route element={<RequireRole />}>
               <Route element={<Layout />}>
                 <Route path="/" element={<HomeRedirect />} />
-                <Route path="/applications" element={<ComingSoon title="Applications" />} />
+                <Route path="/applications" element={<Applications />} />
                 <Route path="/applications/:id" element={<ComingSoon title="Application detail" />} />
 
                 <Route element={<RequireRole roles={['RECRUITER']} />}>
