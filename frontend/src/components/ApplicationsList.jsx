@@ -1,19 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { listApplications, listOpeningApplications, listOpenings } from '../api/api.js';
+import {
+  downloadPipelineCsv,
+  listApplications,
+  listOpeningApplications,
+  listOpenings,
+} from '../api/api.js';
 import { useAlertCount } from '../context/AlertCountContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import { useAsync } from '../hooks/useAsync.js';
 import { useListFilters } from '../hooks/useListFilters.js';
+import { saveBlob } from '../lib/download.js';
 import { toApiQuery } from '../lib/query.js';
 import { isRecruiter } from '../lib/roles.js';
 import ApplicationFilters from './ApplicationFilters.jsx';
 import ApplicationFormModal from './ApplicationFormModal.jsx';
 import ApplicationsTable from './ApplicationsTable.jsx';
+import BulkBar from './BulkBar.jsx';
 import Icon from './Icon.jsx';
 import Pagination from './Pagination.jsx';
-import { EmptyState, ErrorBlock, LoadingBlock } from './States.jsx';
+import { EmptyState, ErrorBlock, LoadingBlock, Spinner } from './States.jsx';
 
 export default function ApplicationsList({
   pinnedOpening = null,
@@ -28,6 +35,8 @@ export default function ApplicationsList({
 
   const { filters, update, setPage, clear } = useListFilters();
   const [createOpen, setCreateOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [exporting, setExporting] = useState(false);
 
   const apiQuery = useMemo(() => {
     const query = toApiQuery(filters);
@@ -62,12 +71,57 @@ export default function ApplicationsList({
   }, [data, filters.page, update]);
 
   const rows = data?.data || [];
+  const stageKey = filters.stage.join(',');
+
+  // Clear per-page selection whenever page, filters, or sort change (F9).
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [
+    pinnedOpening?.id,
+    filters.page,
+    filters.pageSize,
+    filters.q,
+    filters.jobOpeningId,
+    stageKey,
+    filters.source,
+    filters.sort,
+    filters.order,
+    filters.archived,
+  ]);
+
   const hasActiveFilters =
     Boolean(filters.q) ||
     (!pinnedOpening && Boolean(filters.jobOpeningId)) ||
     filters.stage.length > 0 ||
     Boolean(filters.source) ||
     (recruiter && filters.archived !== 'exclude');
+
+  function toggleRow(id) {
+    setSelectedIds((prev) => {
+      if (prev.includes(id)) return prev.filter((item) => item !== id);
+      if (prev.length >= 100) return prev;
+      return [...prev, id];
+    });
+  }
+
+  function toggleAll() {
+    const pageIds = rows.map((r) => r.id);
+    const allPicked = pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
+    setSelectedIds(allPicked ? [] : pageIds.slice(0, 100));
+  }
+
+  async function handleExportCsv() {
+    setExporting(true);
+    try {
+      const { blob, filename } = await downloadPipelineCsv();
+      saveBlob(blob, filename);
+      toast.success(`Exported ${filename}.`);
+    } catch (err) {
+      toast.error(err?.message || 'Unable to export pipeline CSV.');
+    } finally {
+      setExporting(false);
+    }
+  }
 
   function handleCreated(res) {
     setCreateOpen(false);
@@ -83,23 +137,54 @@ export default function ApplicationsList({
     }
   }
 
+  function handleBulkDone() {
+    setSelectedIds([]);
+    reload();
+    refreshAlertCount();
+  }
+
   return (
     <div className="space-y-4">
       {recruiter && (
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          {!canAdd && addDisabledReason && (
-            <span className="text-xs text-slate-600">{addDisabledReason}</span>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {!pinnedOpening ? (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={handleExportCsv}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {exporting ? (
+                  <Spinner className="h-4 w-4 text-slate-700" />
+                ) : (
+                  <Icon name="download" className="h-4 w-4" />
+                )}
+                <span>Export pipeline snapshot</span>
+              </button>
+              <span className="text-xs text-slate-600">
+                Active applications in non-archived openings; filters are not applied
+              </span>
+            </div>
+          ) : (
+            <div />
           )}
-          <button
-            type="button"
-            disabled={!canAdd}
-            title={!canAdd ? addDisabledReason : undefined}
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Icon name="plus" className="h-4 w-4" />
-            <span>New application</span>
-          </button>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {!canAdd && addDisabledReason && (
+              <span className="text-xs text-slate-600">{addDisabledReason}</span>
+            )}
+            <button
+              type="button"
+              disabled={!canAdd}
+              title={!canAdd ? addDisabledReason : undefined}
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Icon name="plus" className="h-4 w-4" />
+              <span>New application</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -165,6 +250,10 @@ export default function ApplicationsList({
                 order={filters.order}
                 onSortChange={update}
                 loading={loading}
+                selectable={recruiter}
+                selectedIds={selectedIds}
+                onToggleRow={toggleRow}
+                onToggleAll={toggleAll}
               />
               <Pagination
                 page={data?.page || filters.page}
@@ -176,6 +265,14 @@ export default function ApplicationsList({
             </div>
           )}
         </>
+      )}
+
+      {recruiter && (
+        <BulkBar
+          selectedIds={selectedIds}
+          onClear={() => setSelectedIds([])}
+          onDone={handleBulkDone}
+        />
       )}
 
       {recruiter && (

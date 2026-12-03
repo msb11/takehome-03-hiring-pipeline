@@ -9,6 +9,8 @@ import ApplicationDetail from './pages/ApplicationDetail.jsx';
 import Applications from './pages/Applications.jsx';
 import Login from './pages/Login.jsx';
 import NotFound from './pages/NotFound.jsx';
+import OpeningDetail from './pages/OpeningDetail.jsx';
+import Openings from './pages/Openings.jsx';
 
 function HomeRedirect() {
   const { user } = useAuth();
@@ -43,8 +45,8 @@ export default function App() {
 
                 <Route element={<RequireRole roles={['RECRUITER']} />}>
                   <Route path="/dashboard" element={<ComingSoon title="Dashboard" />} />
-                  <Route path="/openings" element={<ComingSoon title="Job openings" />} />
-                  <Route path="/openings/:id" element={<ComingSoon title="Opening detail" />} />
+                  <Route path="/openings" element={<Openings />} />
+                  <Route path="/openings/:id" element={<OpeningDetail />} />
                   <Route path="/alerts" element={<ComingSoon title="Stalled alerts" />} />
                 </Route>
               </Route>
